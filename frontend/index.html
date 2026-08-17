@@ -1,0 +1,195 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta
+      name="description"
+      content="MiniMax H3 FL2VA 视频生成控制台前端原型"
+    />
+    <title>H3 Video Studio</title>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <main class="app-shell">
+      <header class="topbar">
+        <a class="brand" href="#" aria-label="H3 Video Studio 首页">
+          <span class="brand-mark" aria-hidden="true">H3</span>
+          <span>
+            <strong>Video Studio</strong>
+            <small>FL2VA workspace</small>
+          </span>
+        </a>
+
+        <div class="topbar-status" aria-label="系统状态">
+          <span class="status-dot" aria-hidden="true"></span>
+          <span>界面原型</span>
+          <span class="status-divider"></span>
+          <span>后端未接入</span>
+        </div>
+      </header>
+
+      <div class="workspace">
+        <aside class="control-panel" aria-label="视频生成参数">
+          <div class="panel-heading">
+            <p class="eyebrow">Create</p>
+            <h1>生成新镜头</h1>
+            <p>描述画面，并按需添加首帧或尾帧。</p>
+          </div>
+
+          <form id="generation-form">
+            <section class="form-section" aria-labelledby="mode-heading">
+              <div class="section-heading">
+                <h2 id="mode-heading">推理模式</h2>
+                <span class="help-text">FL2VA</span>
+              </div>
+              <div class="segmented-control" role="radiogroup" aria-label="推理模式">
+                <label>
+                  <input type="radio" name="mode" value="base" checked />
+                  <span>
+                    <strong>Base</strong>
+                    <small>质量优先</small>
+                  </span>
+                </label>
+                <label>
+                  <input type="radio" name="mode" value="turbo" />
+                  <span>
+                    <strong>Turbo</strong>
+                    <small>速度优先</small>
+                  </span>
+                </label>
+              </div>
+            </section>
+
+            <section class="form-section" aria-labelledby="task-heading">
+              <div class="section-heading">
+                <h2 id="task-heading">生成方式</h2>
+              </div>
+              <div class="segmented-control" role="radiogroup" aria-label="生成方式">
+                <label>
+                  <input type="radio" name="task" value="t2va" />
+                  <span>
+                    <strong>文生视频</strong>
+                    <small>仅使用提示词</small>
+                  </span>
+                </label>
+                <label>
+                  <input type="radio" name="task" value="fl2va" checked />
+                  <span>
+                    <strong>首尾帧</strong>
+                    <small>控制画面起止</small>
+                  </span>
+                </label>
+              </div>
+            </section>
+
+            <section class="form-section" aria-labelledby="prompt-heading">
+              <div class="section-heading">
+                <label id="prompt-heading" for="prompt">文本提示词</label>
+                <span id="prompt-count" class="help-text">0 / 2000</span>
+              </div>
+              <textarea
+                id="prompt"
+                name="prompt"
+                maxlength="2000"
+                rows="6"
+                placeholder="例如：夜色中的海岸公路，一辆黑色跑车驶过湿润路面，电影级光影，镜头缓慢向前推进……"
+                required
+              ></textarea>
+            </section>
+
+            <section id="frame-section" class="form-section" aria-labelledby="frame-heading">
+              <div class="section-heading">
+                <h2 id="frame-heading">关键帧</h2>
+                <span class="help-text">至少上传一张</span>
+              </div>
+
+              <div class="frame-grid">
+                <label class="upload-card" data-upload-card="first">
+                  <input id="first-frame" type="file" accept="image/png,image/jpeg,image/webp" />
+                  <img class="upload-preview" alt="首帧预览" />
+                  <span class="upload-content">
+                    <span class="upload-icon" aria-hidden="true">＋</span>
+                    <strong>上传首帧</strong>
+                    <small>PNG、JPG 或 WebP</small>
+                  </span>
+                  <button class="remove-upload" type="button" aria-label="移除首帧">×</button>
+                </label>
+
+                <label class="upload-card" data-upload-card="last">
+                  <input id="last-frame" type="file" accept="image/png,image/jpeg,image/webp" />
+                  <img class="upload-preview" alt="尾帧预览" />
+                  <span class="upload-content">
+                    <span class="upload-icon" aria-hidden="true">＋</span>
+                    <strong>上传尾帧</strong>
+                    <small>可选</small>
+                  </span>
+                  <button class="remove-upload" type="button" aria-label="移除尾帧">×</button>
+                </label>
+              </div>
+            </section>
+
+            <section class="preset-card" aria-labelledby="preset-heading">
+              <div>
+                <p class="eyebrow">Fixed preset</p>
+                <h2 id="preset-heading">第一版输出规格</h2>
+              </div>
+              <dl>
+                <div><dt>画面</dt><dd>1344 × 768</dd></div>
+                <div><dt>时长</dt><dd>约 5 秒</dd></div>
+                <div><dt>帧率</dt><dd>24 FPS</dd></div>
+                <div><dt>音频</dt><dd>立体声</dd></div>
+              </dl>
+            </section>
+
+            <button class="generate-button" type="submit">
+              <span class="button-spark" aria-hidden="true">✦</span>
+              <span>生成视频</span>
+            </button>
+            <p id="form-message" class="form-message" role="status" aria-live="polite"></p>
+          </form>
+        </aside>
+
+        <section class="preview-panel" aria-labelledby="preview-heading">
+          <div class="preview-header">
+            <div>
+              <p class="eyebrow">Preview</p>
+              <h2 id="preview-heading">视频预览</h2>
+            </div>
+            <span class="preview-badge">等待生成</span>
+          </div>
+
+          <div class="video-stage">
+            <div class="stage-grid" aria-hidden="true"></div>
+            <div class="empty-preview">
+              <span class="play-mark" aria-hidden="true">▶</span>
+              <h3>生成结果将在这里播放</h3>
+              <p>完成左侧设置后即可开始生成。当前版本仅展示界面，不会调用后端服务。</p>
+            </div>
+            <div class="stage-meta" aria-hidden="true">
+              <span>00:00:00</span>
+              <span>1344 × 768</span>
+            </div>
+          </div>
+
+          <div class="preview-notes">
+            <div>
+              <span class="note-number">01</span>
+              <p><strong>设置镜头</strong><br />输入提示词并选择关键帧。</p>
+            </div>
+            <div>
+              <span class="note-number">02</span>
+              <p><strong>等待生成</strong><br />后续接入任务状态与进度。</p>
+            </div>
+            <div>
+              <span class="note-number">03</span>
+              <p><strong>查看成片</strong><br />生成的视频会出现在预览区。</p>
+            </div>
+          </div>
+        </section>
+      </div>
+    </main>
+
+    <script src="./app.js"></script>
+  </body>
+</html>
