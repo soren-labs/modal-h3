@@ -1,6 +1,9 @@
 import hashlib
+import importlib
+import multiprocessing
 import json
 import os
+import resource
 import shutil
 import signal
 import subprocess
@@ -44,6 +47,7 @@ SGLANG_IMAGE = (
 
 SGLANG_PORT = 30010
 SGLANG_BASE_URL = f"http://127.0.0.1:{SGLANG_PORT}"
+SERVING_RUNTIME_MODULE = "sglang.multimodal_gen.runtime.launch_server"
 
 GPU_TYPE = "B300"
 GPU_COUNT = 1
@@ -349,6 +353,80 @@ def verify_runtime() -> dict[str, Any]:
     }
 
 
+def _probe_fork_import(writer: Any) -> None:
+    import torch
+
+    writer.send(
+        {
+            "pid": os.getpid(),
+            "serving_runtime_inherited": SERVING_RUNTIME_MODULE in sys.modules,
+            "cuda_initialized": torch.cuda.is_initialized(),
+        }
+    )
+    writer.close()
+
+
+@app.function(
+    image=runtime_image,
+    volumes={str(MODEL_MOUNT): model_volume.with_mount_options(read_only=True)},
+    cpu=4.0,
+    memory=16 * 1024,
+    timeout=30 * 60,
+)
+def profile_startup_cpu() -> str:
+    """Measure CPU-safe import/config costs without launching SGLang or CUDA."""
+
+    top_import_started = time.perf_counter()
+    import sglang
+    top_import_seconds = time.perf_counter() - top_import_started
+    serving_import_seconds = _import_serving_runtime()
+
+    import torch
+
+    argument_values = _server_argument_values("base")
+    if not torch.cuda.is_available():
+        argument_values = [
+            value for value in argument_values if value != "--direct-gpu-weight-loading"
+        ]
+    config_started = time.perf_counter()
+    server_args = _prepare_server_args_from_values(argument_values)
+    config_seconds = time.perf_counter() - config_started
+
+    reader, writer = multiprocessing.get_context("fork").Pipe(duplex=False)
+    fork_started = time.perf_counter()
+    process = multiprocessing.get_context("fork").Process(
+        target=_probe_fork_import, args=(writer,)
+    )
+    process.start()
+    writer.close()
+    fork_result = reader.recv()
+    reader.close()
+    process.join(timeout=10)
+
+    result = {
+        "sglang": str(getattr(sglang, "__version__", "unknown")),
+        "torch": torch.__version__,
+        "torch_cuda": torch.version.cuda,
+        "top_import_seconds": top_import_seconds,
+        "serving_runtime_import_seconds": serving_import_seconds,
+        "server_args_config_seconds": config_seconds,
+        "fork_probe_seconds": time.perf_counter() - fork_started,
+        "fork_result": fork_result,
+        "max_rss_mib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024,
+        "server_args": {
+            "model_path": server_args.model_path,
+            "model_variant": server_args.model_variant,
+            "served_model_name": server_args.served_model_name,
+            "warmup_mode": server_args.warmup_mode,
+            "direct_gpu_weight_loading": server_args.direct_gpu_weight_loading,
+            "host": server_args.host,
+            "port": server_args.port,
+            "platform": "cpu",
+        },
+    }
+    return json.dumps(result)
+
+
 def _http_json(
     method: str,
     path: str,
@@ -388,7 +466,23 @@ def _wait_for_server(proc: subprocess.Popen[Any], timeout: float) -> None:
             )
         if _server_is_healthy():
             return
-        time.sleep(5)
+        time.sleep(0.5)
+    raise TimeoutError(f"SGLang did not become healthy within {timeout:.0f}s")
+
+
+def _wait_for_server_process(
+    proc: multiprocessing.Process, timeout: float
+) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        proc.join(timeout=0)
+        if proc.exitcode is not None:
+            raise RuntimeError(
+                f"SGLang exited with code {proc.exitcode} before becoming healthy"
+            )
+        if _server_is_healthy():
+            return
+        time.sleep(0.5)
     raise TimeoutError(f"SGLang did not become healthy within {timeout:.0f}s")
 
 
@@ -463,6 +557,36 @@ def _server_command(mode: ModeName) -> list[str]:
     return command
 
 
+def _server_argument_values(mode: ModeName) -> list[str]:
+    """Values after `sglang serve`, suitable for prepare_server_args()."""
+
+    return _server_command(mode)[2:]
+
+
+def _prepare_server_args_from_values(argument_values: list[str]) -> Any:
+    """Build SGLang ServerArgs without depending on sys.argv from the parent.
+
+    prepare_server_args() inspects sys.argv to decide which arguments were
+    explicitly provided; in a fork child sys.argv points at the Modal entrypoint,
+    so programmatic values would be dropped. Parse manually and mark the parsed
+    names explicitly instead.
+    """
+
+    from sglang.multimodal_gen.runtime.server_args import ServerArgs
+    from sglang.multimodal_gen.utils import FlexibleArgumentParser
+
+    parser = FlexibleArgumentParser()
+    ServerArgs.add_cli_args(parser)
+    raw_args, unknown_args = parser.parse_known_args(argument_values)
+    explicit = {
+        arg.split("=", 1)[0].replace("-", "_").lstrip("_")
+        for arg in argument_values
+        if arg.startswith("--")
+    }
+    setattr(raw_args, "_sglang_explicit_arg_names", explicit)
+    return ServerArgs.from_cli_args(raw_args, unknown_args)
+
+
 def _configure_compile_cache_env() -> None:
     """Redirect JIT caches only after Modal has mounted the cache Volume."""
 
@@ -480,6 +604,25 @@ def _configure_compile_cache_env() -> None:
         os.environ[key] = str(path)
     # Recommended by Modal for GPU snapshots involving TorchInductor.
     os.environ["TORCHINDUCTOR_COMPILE_THREADS"] = "1"
+
+
+def _import_serving_runtime() -> float:
+    """Import the exact server path so fork children inherit it after restore."""
+
+    started = time.perf_counter()
+    importlib.import_module(SERVING_RUNTIME_MODULE)
+    return time.perf_counter() - started
+
+
+def _run_sglang_server_process(argument_values: list[str]) -> None:
+    """Run SGLang in a process that inherits snapshot-time Python imports."""
+
+    os.setsid()
+    multiprocessing.set_start_method("fork", force=True)
+    from sglang.multimodal_gen.runtime import launch_server
+
+    server_args = _prepare_server_args_from_values(argument_values)
+    launch_server.dispatch_launch(server_args)
 
 
 @app.cls(
@@ -511,6 +654,7 @@ class H3Worker:
             raise ValueError("mode must be base or turbo")
         self.snapshot_build_started_at = time.time()
         build_started = time.monotonic()
+        _configure_compile_cache_env()
 
         # These imports consist of many small Python/shared-library files. Keeping
         # their CPU state in the snapshot avoids placing any safetensors weights in
@@ -518,6 +662,8 @@ class H3Worker:
         import importlib.metadata
 
         import sglang
+        serving_runtime_import_seconds = _import_serving_runtime()
+        self.server_argument_values = _server_argument_values(self.mode)
 
         distribution_versions: dict[str, str] = {}
         for name in ("torch", "transformers", "diffusers", "sglang"):
@@ -528,11 +674,15 @@ class H3Worker:
         self.snapshot_runtime = {
             "sglang": str(getattr(sglang, "__version__", "unknown")),
             "python": sys.version.split()[0],
+            "serving_runtime_module": SERVING_RUNTIME_MODULE,
+            "serving_runtime_import_seconds": serving_runtime_import_seconds,
+            "max_rss_mib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024,
             "distributions": distribution_versions,
         }
+        compile_volume.commit()
         self.snapshot_build_seconds = time.monotonic() - build_started
         print(
-            f"Small-file CPU snapshot ready: mode={self.mode} "
+            f"CPU runtime snapshot ready: mode={self.mode} "
             f"build_seconds={self.snapshot_build_seconds:.3f}",
             flush=True,
         )
@@ -541,12 +691,22 @@ class H3Worker:
     def load_weights_from_volume(self) -> None:
         load_started = time.monotonic()
         self.container_started_at = time.time()
-        self.model_validation = _validate_worker_model_tree(self.mode)
-        _configure_compile_cache_env()
+        # Bootstrap verifies the immutable, pinned Volume before deployment. Do
+        # not spend cold-start metadata round trips rewalking it here.
+        self.model_validation = {
+            "status": "preverified_at_bootstrap",
+            "model_root": str(MODEL_ROOT),
+            "mode": self.mode,
+        }
         command = _server_command(self.mode)
         print("Starting SGLang from Volume weights:", " ".join(command), flush=True)
-        self.proc = subprocess.Popen(command, start_new_session=True)
-        _wait_for_server(self.proc, WORKER_STARTUP_TIMEOUT_SECONDS - 60)
+        self.proc = multiprocessing.get_context("fork").Process(
+            target=_run_sglang_server_process,
+            args=(self.server_argument_values,),
+            name="sglang-fl2va-server",
+        )
+        self.proc.start()
+        _wait_for_server_process(self.proc, WORKER_STARTUP_TIMEOUT_SECONDS - 60)
         self.volume_load_seconds = time.monotonic() - load_started
         compile_volume.commit()
         print(
@@ -699,13 +859,48 @@ class H3Worker:
     def stop(self) -> None:
         if not hasattr(self, "proc"):
             return
-        if self.proc.poll() is not None:
-            return
-        os.killpg(self.proc.pid, signal.SIGTERM)
-        try:
-            self.proc.wait(timeout=25)
-        except subprocess.TimeoutExpired:
-            os.killpg(self.proc.pid, signal.SIGKILL)
+        if self.proc.is_alive():
+            os.killpg(os.getpgid(self.proc.pid), signal.SIGTERM)
+            self.proc.join(timeout=25)
+        if self.proc.is_alive():
+            os.killpg(os.getpgid(self.proc.pid), signal.SIGKILL)
+            self.proc.join(timeout=5)
+
+
+@app.cls(
+    image=runtime_image,
+    volumes={str(COMPILE_CACHE_MOUNT): compile_volume},
+    cpu=4.0,
+    memory=16 * 1024,
+    min_containers=0,
+    max_containers=1,
+    scaledown_window=10,
+    timeout=30 * 60,
+    enable_memory_snapshot=True,
+)
+class SnapshotProbe:
+    """CPU-only probe for validating deep imports in a Modal memory snapshot."""
+
+    @modal.enter(snap=True)
+    def build_snapshot(self) -> None:
+        started = time.monotonic()
+        _configure_compile_cache_env()
+        self.serving_runtime_import_seconds = _import_serving_runtime()
+        self.snapshot_build_seconds = time.monotonic() - started
+        compile_volume.commit()
+
+    @modal.method()
+    def readiness(self) -> dict[str, Any]:
+        import torch
+
+        return {
+            "serving_runtime_module": SERVING_RUNTIME_MODULE,
+            "serving_runtime_preloaded": SERVING_RUNTIME_MODULE in sys.modules,
+            "serving_runtime_import_seconds": self.serving_runtime_import_seconds,
+            "snapshot_build_seconds": self.snapshot_build_seconds,
+            "cuda_initialized": torch.cuda.is_initialized(),
+            "max_rss_mib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024,
+        }
 
 
 @app.local_entrypoint()
@@ -728,6 +923,14 @@ def main(
         print(json.dumps(verify_models.remote(), indent=2, sort_keys=True))
     elif action == "verify-runtime":
         print(json.dumps(verify_runtime.remote(), indent=2, sort_keys=True))
+    elif action == "profile-startup-cpu":
+        print(json.dumps(profile_startup_cpu.remote(), indent=2, sort_keys=True))
+    elif action == "probe-snapshot":
+        print(
+            json.dumps(
+                SnapshotProbe().readiness.remote(), indent=2, sort_keys=True
+            )
+        )
     elif action == "readiness":
         print(
             json.dumps(
@@ -766,5 +969,5 @@ def main(
     else:
         raise ValueError(
             "action must be status, prepare, verify-models, verify-runtime, "
-            "readiness, or generate"
+            "profile-startup-cpu, probe-snapshot, readiness, or generate"
         )

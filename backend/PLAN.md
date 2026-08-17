@@ -13,6 +13,17 @@ Volume 到 GPU 的直接权重加载。下一轮必须针对约 163 秒的 SGLan
 CLI/import/scheduler 固定开销做 direct Diffusers A/B，不能通过扩大 snapshot
 来掩盖该开销。
 
+第二轮无 GPU 验证（2026-08-17）：定位并修复程序化启动 SGLang 时
+`--model-path` 被丢弃的问题（`prepare_server_args()` 依赖 `sys.argv`
+判断显式参数，fork 子进程里 `sys.argv` 是 Modal 入口，必须手动标记
+显式参数名）。CPU 容器实测：完整 serving runtime 深度导入约 25-61 秒，
+配置解析约 2.2 秒，fork 子进程确认继承已导入模块且 CUDA 未初始化。
+部署 `SnapshotProbe` 后验证内存快照：首次调用（含构建快照）约 161 秒，
+第二次恢复后调用约 0.6 秒，`serving_runtime_preloaded=true`，
+`cuda_initialized=false`。这些结果证明深度导入可通过 CPU memory snapshot
+与 fork 复用，理论上能把 SGLang 的固定 import/CLI 开销从每次冷启动中
+消除。尚未执行 GPU 全流程验证，B300 端到端冷启动优化待测。
+
 第一版分为两个连续里程碑：
 
 - **Phase 0：推理验证。** 不做公开 FastAPI，只通过 `modal run` 调用 Worker 完成标准基准和 FL2VA 测试。
