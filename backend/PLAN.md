@@ -1,184 +1,269 @@
-# MiniMax H3 Modal 后端开发计划
+# MiniMax H3 Modal 后端第一版计划
 
-## 1. 目标与实施边界
+## 1. 第一版目标
 
-第一阶段只部署并跑通 MiniMax H3 的 **FL2VA 权重分区**，覆盖：
+第一版先把问题收敛为：
 
-- T2VA：文本生成带同步音频的视频。
-- FL2VA：首帧、尾帧、首尾帧生成带同步音频的视频。
-- Base 推理：实际去噪步数允许 `2–100`，默认 `20`。
-- Turbo 推理：实际去噪步数允许 `4–12`，默认 `8`。
-- 768 像素短边、24fps、4–15 秒、多种宽高比。
-- 异步任务、素材上传、状态查询、结果下载、取消和定时清理。
+> 在 Modal 上使用单张 B300、单个 SGLang Server 和一份 FL2VA 权重，可靠跑通 MiniMax H3 Base 与 Turbo，并测清冷启动、显存、速度和输出质量。
 
-第一阶段不下载或启动 Ref2VA 权重，不支持参考音频、参考视频、V2V 或图片语义参考。这些能力在 FL2VA 单卡 B300 验收通过后进入第二阶段。
+第一版分为两个连续里程碑：
 
-本计划当前只作为设计文档保存，不执行分支创建、依赖安装、模型下载或 Modal 部署。
+- **Phase 0：推理验证。** 不做公开 FastAPI，只通过 `modal run` 调用 Worker 完成标准基准和 FL2VA 测试。
+- **Phase 1a：极薄 API。** Phase 0 通过后，再增加提交、查询、取消和下载接口。
 
-## 2. 分支与目录
+明确延后：Ref2VA、参考音频、参考视频、V2V、素材注册表、Modal Dict、任务历史、分页、幂等、自动清理、多输出和任意步数。
 
-正式实施时按以下顺序处理：
+## 2. 仓库状态与代码边界
 
-1. 在现有 `feature` 分支提交 `frontend/.gitkeep`，保留其作为前端开发分支。
-2. 从空的 `main` 创建 `feature/backend`。
-3. 后端代码全部放在 `backend/`，包括 Modal App、FastAPI、数据模型、测试、部署脚本和说明。
-4. 使用 `uv` 管理本地 Python 环境，通过 `uv run modal ...` 使用现有 `~/.modal.toml` 凭据，不提交任何令牌。
+- 当前后端开发分支为 `backend-feature`。
+- `backend-feature` 只包含 `backend/`；前端代码只存在于 `feature` 分支的 `frontend/`。
+- Phase 0 预计仅需要以下职责模块：
+  - 模型准备：下载并校验 FL2VA 与 Turbo LoRA。
+  - `H3Worker`：管理单 B300 和本地 SGLang 生命周期。
+  - Smoke/benchmark：执行固定测试并记录指标。
+- 使用 `uv` 管理本地环境，通过 `uv run modal ...` 使用现有 `~/.modal.toml` 凭据。
+- 不在仓库中保存 Modal、API 或 Hugging Face 密钥。
 
-## 3. 第一阶段架构：FL2VA 优先
+## 3. Phase 0 架构
 
-### Modal 资源
+```text
+modal run / smoke cases
+          │
+          ▼
+  H3Worker @modal.cls
+          │
+       1× B300
+          │
+ @modal.enter() 启动一次
+          │
+ SGLang + MiniMax-H3 FL2VA
+          │
+   Larry LoRA dynamic mode
+       ┌──┴──┐
+       │     │
+     Base  Turbo
+    LoRA关  LoRA开
+       └──┬──┘
+          │
+       MP4 输出
+          │
+  minimax-h3-media Volume
+```
 
-- 一个持久化 Modal App，提供无 GPU 的 FastAPI Web Function。
-- 一个参数化 B300 Worker，按 profile 建立独立的自动伸缩池：
-  - `fl2va-base`
-  - `fl2va-turbo`
-- 每个 profile 使用单张 B300、单请求并发、最多一个容器。
-- `min_containers=0`，`scaledown_window` 为部署参数，默认推理完成后保留 60 秒再缩容到零。
-- 下载视频由无 GPU API 容器完成，不重置 GPU 的缩容计时。
+### 单一 Worker
 
-### SGLang 服务
+- 只创建一个 `H3Worker` 自动伸缩池，不拆分 `fl2va-base` 和 `fl2va-turbo`。
+- Worker 使用 `gpu="B300"`、单输入并发、`max_containers=1`、`min_containers=0`。
+- `@modal.enter()` 在容器冷启动时启动一次 localhost SGLang Server，完成健康检查后才接受生成调用。
+- Base 和 Turbo 请求串行执行，避免 LoRA 全局状态切换发生竞态。
+- Worker 每次请求前显式设置目标状态：
+  - Base：停用 Larry LoRA。
+  - Turbo：启用 Larry LoRA，`lora_scale=1.0`，使用 dynamic merge mode。
+- 只有 benchmark 证明 dynamic LoRA 开销不可接受，才考虑将 Base/Turbo 拆为独立池。
 
-- 固定 SGLang `v0.5.17`，CUDA 13.1 或更高版本。
-- 冷启动时在 Worker 内启动本地 `sglang serve`，监听容器内部端口，健康检查通过后才接收推理任务。
-- Base profile 使用 `--model-variant fl2va` 和 BF16/FP32 原始权重。
-- Turbo profile 在相同分区上加载 Larry Turbo LoRA：
-  - 仓库：`larryvrh/MiniMax-H3-Turbo-Lora`
-  - 文件：`minimax_h3_turbo_v4_step600_ema.safetensors`
-  - LoRA scale：`1.0`
-- API 的 `steps` 表示实际去噪次数，内部转换为 `num_inference_steps = steps + 1`。因此 Turbo `steps=8` 传给 SGLang 的值为 `9`。
-- Turbo 非 8 步请求允许执行，但任务响应附带“非标准 LoRA 计划，质量未验证”的 warning。
+### 固定运行版本
 
-### Modal 存储
+- SGLang：`v0.5.17`。
+- CUDA：B300 要求的 13.1 或更高版本。
+- H3：`MiniMaxAI/MiniMax-H3@42ed227ee7df40d41602854ae760620d6eb651fe`。
+- Turbo LoRA：`larryvrh/MiniMax-H3-Turbo-Lora@43a74557ac3f6539db8e0f2a959d03feb7a81480`。
+- LoRA 文件：`minimax_h3_turbo_v4_step600_ema.safetensors`。
+- 第一版保持 BF16/FP32 Base，不启用 FP8、FSDP、`quality=high` 或 GPU Memory Snapshot。
 
-- `minimax-h3-models` Volume：永久保存 FL2VA 权重、Turbo LoRA 和编译缓存；Worker 只读挂载。
-- `minimax-h3-media` Volume：保存上传素材、任务 manifest 和输出 MP4。
-- Modal Dict：保存任务状态、Modal FunctionCall ID、错误、进度和结果元数据。
-- FL2VA 验收前不下载 Ref2VA，避免提前占用约 134GB 额外存储。
-- 上传素材保留 24 小时，输出保留 7 天；定时清理必须跳过排队或运行中的任务。
+## 4. 模型 Volume
 
-### 固定版本
+第一阶段只准备根模型索引、FL2VA 分区和 Larry LoRA，不下载 Ref2VA 或旧版重复权重。
 
-- H3 模型：`MiniMaxAI/MiniMax-H3@42ed227ee7df40d41602854ae760620d6eb651fe`
-- Turbo LoRA：`larryvrh/MiniMax-H3-Turbo-Lora@43a74557ac3f6539db8e0f2a959d03feb7a81480`
-- SGLang：`v0.5.17`
+目标目录：
 
-## 4. 第一阶段 API 契约
+```text
+/models/MiniMax-H3/
+├── model_index.json
+└── FL2VA/
+    ├── model_index.json
+    ├── processor/
+    ├── tokenizer/
+    ├── text_encoder/
+    ├── transformer/
+    ├── video_vae/
+    └── audio_vae/
 
-所有 `/v1/*` 接口使用 Modal Secret 中的 Bearer Token。浏览器端不得保存该 Token，前端应通过自己的服务端代理调用。
+/models/loras/minimax-h3-turbo/
+└── minimax_h3_turbo_v4_step600_ema.safetensors
+```
 
-### 端点
+SGLang 必须从模型根目录启动：
+
+```text
+--model-path /models/MiniMax-H3
+--model-variant fl2va
+```
+
+禁止将 `--model-path` 指向 `/models/MiniMax-H3/FL2VA`；权重分区映射由 SGLang 的 `--model-variant` 处理。
+
+Modal 存储：
+
+- `minimax-h3-models`：永久保存模型、LoRA 和必要缓存，Worker 只读挂载。
+- `minimax-h3-media`：保存 Phase 0 输入图片、输出 MP4 和 benchmark JSON。
+- Phase 0 不创建 Modal Dict，也不实现自动 TTL 清理。
+
+模型准备任务必须：
+
+1. 使用固定 revision 和 allow-pattern 下载所需文件。
+2. 在临时目录完成后再原子移动到最终目录，避免半下载状态被 Worker 读取。
+3. 校验必要索引和权重文件存在后再 `Volume.commit()`。
+4. 重复执行时能够识别已完成 revision，不重复下载。
+
+## 5. 推理 preset
+
+Phase 0 不开放任意参数空间，只实现固定 preset：
+
+| Preset | 用途 | SGLang 参数 |
+| --- | --- | --- |
+| `base_reference` | 官方参考基准和容量门槛 | Base、`num_inference_steps=50`、5 秒、1344×768、24fps |
+| `base_fast` | 内部探索性生产候选 | Base、20 次实际去噪，内部 sigma 点数为 21 |
+| `turbo` | 第一版 Turbo | Larry LoRA、8 次实际去噪，内部 `num_inference_steps=9` |
+
+所有 preset 固定：
+
+- `outputs=1`
+- `flow_shift=12`
+- `audio_flow_shift=3`
+- lossless 原始路径
+- 最高文件输出质量
+- 单一明确 seed；未提供时生成 seed 并写入结果元数据
+
+Phase 0 的目标不是验证所有时长和比例，而是先让官方参考形状成为 ground truth。参数化时长、宽高比和高级步数在 Phase 1b 以后开放。
+
+## 6. Phase 0 执行顺序
+
+### Gate A：环境与权重
+
+1. 构建固定版本的 Modal Image，确认 B300、CUDA、PyTorch、SGLang 和 FFmpeg 版本。
+2. 只下载 `model_index.json`、`FL2VA/**` 和指定 Larry LoRA 到模型 Volume。
+3. 在无 GPU 函数中校验目录结构、revision、文件总量和关键索引。
+
+### Gate B：单卡标准基准
+
+启动单个 B300 Worker，首先运行最接近 SGLang 官方 workload 的 T2VA：
+
+```text
+task: t2va
+size: 1344×768
+duration: 约 5 秒
+fps: 24
+num_inference_steps: 50
+flow_shift: 12
+audio_flow_shift: 3
+outputs: 1
+```
+
+这是容量和正确性门槛。若 OOM、启动失败或输出损坏，立即停止，不自动增加 GPU、不启用 FP8、不降低步数，也不下载 Ref2VA。
+
+### Gate C：FL2VA 与 Turbo
+
+Gate B 通过后，按顺序执行：
+
+1. Base 首帧 FL2VA，保持 5 秒/50 inference steps。
+2. Turbo T2VA，8 次实际去噪。
+3. Turbo 首帧 FL2VA，8 次实际去噪。
+4. `base_fast` T2VA，20 次实际去噪，作为内部质量与速度对照。
+
+尾帧和首尾帧组合在 Phase 1a 前补测，但不阻塞最初的单卡可行性结论。
+
+## 7. 指标与验收
+
+每次运行写入一个 JSON benchmark record，至少包含：
+
+- Modal container ID、GPU 型号和版本 revision。
+- 容器调度/启动时间。
+- Python 与 SGLang 初始化时间。
+- 模型权重加载时间。
+- SGLang ready 时间。
+- 推理总时间、SGLang denoise/decode 时间。
+- 峰值 GPU 显存、CPU 内存和临时磁盘使用量。
+- 请求 preset、task、prompt hash、seed、输入媒体 hash。
+- 输出路径、文件大小、SHA-256。
+- `ffprobe` 得到的 codec、尺寸、帧数、fps、时长、音频 codec、采样率和声道数。
+
+Phase 0 通过标准：
+
+- 单 B300 成功完成 `base_reference` T2VA。
+- Base 首帧 FL2VA、Turbo T2VA、Turbo 首帧 FL2VA 均成功。
+- 输出为 MP4/H.264、24fps、768 短边，并包含 AAC 双声道 32kHz 音频。
+- Base 请求前后关闭 LoRA、Turbo 请求启用 LoRA，连续交替调用不串状态。
+- 同 seed、同 preset 的重复请求行为可复现到 SGLang 能保证的范围。
+- 记录一次冷启动和至少一次同容器 warm inference。
+
+### Keep-warm 决策
+
+不在代码中写死 60 秒。使用部署环境变量：
+
+```text
+H3_KEEP_WARM_SECONDS
+```
+
+Phase 0 测试时显式传值。完成 cold/warm benchmark 后，根据“权重加载成本、相邻调用间隔、B300 空闲费用”确定正式默认值并写回部署说明。GPU Memory Snapshot 不作为权重加载优化方案，因为它不能消除从 Volume 读取大模型权重的主要时间。
+
+## 8. Phase 1a：极薄 API
+
+只有 Phase 0 验收通过后才实现。
+
+### API 原则
+
+- Modal `FunctionCall` 本身就是任务系统。
+- `video_id` 直接等于 `FunctionCall.object_id`。
+- 不创建 Modal Dict、不复制一套任务状态机、不实现任务列表或分页。
+- API 使用 Modal Secret 中的 Bearer Token；前端通过自己的服务端代理调用。
+
+### 最小端点
 
 | 方法 | 路径 | 行为 |
 | --- | --- | --- |
-| `GET` | `/health` | 返回 API、Volume 和部署版本状态，不启动 GPU |
-| `GET` | `/v1/models/minimax-h3/capabilities` | 返回第一阶段可用任务、宽高比、步数和限制 |
-| `POST` | `/v1/assets` | Multipart 上传图片，返回 `asset_id` |
-| `DELETE` | `/v1/assets/{asset_id}` | 删除未被运行中任务引用的素材 |
-| `POST` | `/v1/videos` | 校验并异步创建任务，返回 `202` |
-| `GET` | `/v1/videos/{video_id}` | 查询任务状态和输出元数据 |
-| `GET` | `/v1/videos/{video_id}/content?variant=0` | 下载指定 MP4 |
-| `GET` | `/v1/videos` | 游标分页查询任务 |
-| `DELETE` | `/v1/videos/{video_id}` | 取消未完成任务；已完成任务删除结果 |
+| `GET` | `/health` | 返回 API 和固定版本，不启动 GPU |
+| `POST` | `/v1/videos` | 保存本次可选首/尾帧并调用 `H3Worker.generate.spawn()`，返回 `202` |
+| `GET` | `/v1/videos/{video_id}` | 使用 `FunctionCall.from_id().get(timeout=0)` 返回 pending、succeeded 或 failed |
+| `DELETE` | `/v1/videos/{video_id}` | 调用 `FunctionCall.cancel()` |
+| `GET` | `/v1/videos/{video_id}/content` | 成功后从 media Volume 流式返回 MP4 |
 
-### 创建视频请求
+### 第一版请求面
 
-```json
-{
-  "model": "minimax-h3",
-  "mode": "turbo",
-  "task": "fl2va",
-  "prompt": "The supplied frame continues with natural motion.",
-  "resolution": "768p",
-  "aspect_ratio": "auto",
-  "duration_seconds": 5,
-  "steps": 8,
-  "seed": 1234,
-  "outputs": 1,
-  "conditions": [
-    {
-      "asset_id": "asset_01...",
-      "type": "image",
-      "position": "first"
-    }
-  ]
-}
-```
+- `mode` 只允许 `base | turbo`。
+- `task` 只允许 `t2va | fl2va`。
+- `base` 映射到已验收的 Base preset；`turbo` 固定为 Larry 8 次实际去噪。
+- `outputs` 固定为 1，不接收自定义 steps。
+- FL2VA 通过同一个 multipart 请求直接上传首帧和/或尾帧，不建立独立 asset registry。
+- 请求返回相对状态 URL 和内容 URL。
+- FunctionCall 查询有效期与 Modal 的 7 天结果保留窗口对齐；更长历史以后再引入持久任务索引。
 
-### 校验规则
+## 9. 后续阶段
 
-- `task` 第一阶段只能为 `t2va` 或 `fl2va`。
-- `t2va` 必须没有条件素材。
-- `fl2va` 必须包含一到两张图片，组合只能为首帧、尾帧或首帧加尾帧。
-- `resolution` 固定为 `768p`。
-- `aspect_ratio`：`auto | 21:9 | 16:9 | 4:3 | 1:1 | 3:4 | 9:16`。
-- `duration_seconds`：`4–15`。
-- Base `steps`：`2–100`，默认 `20`。
-- Turbo `steps`：`4–12`，默认 `8`。
-- `outputs`：`1–10`。
-- `seed`：`0` 到有符号 64 位整数上限；未提供时由服务端生成并返回。
-- 固定 `flow_shift=12`、`audio_flow_shift=3`、lossless 采样和最高文件输出质量。
-- `Idempotency-Key` 相同的重复提交返回原任务，不产生第二次 GPU 推理。
+### Phase 1b：产品参数和任务管理
 
-统一错误格式：
+在真实前端需求出现后再增加：
 
-```json
-{
-  "error": {
-    "code": "invalid_request",
-    "message": "FL2VA requires a first frame, last frame, or both",
-    "field": "conditions",
-    "retryable": false
-  }
-}
-```
+- 时长和宽高比选择。
+- Base/Turbo 高级 steps。
+- 多输出。
+- Asset registry、Modal Dict、任务历史、分页和幂等。
+- 输入 24 小时、结果 7 天的定时清理。
+- 更详细的 queued/starting/running 进度。
 
-任务状态固定为：`queued | starting | running | succeeded | failed | cancelled`。
+### Phase 2：Ref2VA
 
-## 5. 第一阶段实施顺序
+在 FL2VA 产品路径稳定后：
 
-1. 建立 `feature/backend` 和 Python 项目骨架，完成纯本地请求模型与校验测试。
-2. 创建 Modal Volume、Dict 和 Secret 定义，实现只下载 FL2VA 与指定 Turbo LoRA 的模型准备任务。
-3. 实现 `fl2va-base` 单卡 B300 Worker，启动 SGLang 并完成最小 T2VA 调用。
-4. 运行单卡容量门槛测试：4 秒、16:9、Base、20 次实际去噪。
-5. 容量门槛通过后，实现 FL2VA 首帧、尾帧、首尾帧请求。
-6. 增加 `fl2va-turbo` profile，并验证默认 8 次实际去噪。
-7. 实现 FastAPI、Bearer 鉴权、素材上传、异步任务、轮询、取消和下载。
-8. 增加定时清理、结构化日志、任务耗时和峰值显存记录。
-9. 部署 App，输出稳定 API URL 和前端接入示例。
+1. 下载并持久化 Ref2VA 分区。
+2. 新增独立 `ref2va-base` Worker；不加载 FL2VA Turbo LoRA。
+3. 增加图片语义参考、音频参考、视频参考和 V2V。
+4. 验证条件顺序、提示词标签、视频偏移和同步音轨。
 
-如果单卡 B300 在第一条 Base 请求中 OOM，则立即停止第一阶段，不自动增加 GPU、不启用 FP8，也不下载 Ref2VA；报告实际峰值与失败阶段，再单独调整方案。
+## 10. 依据
 
-## 6. 第一阶段测试与验收
-
-- 单元测试覆盖请求矩阵、步数 `+1` 转换、首尾帧组合、宽高比、时长、幂等和错误结构。
-- API 测试覆盖 `401/404/409/422/429/500`、上传限制、取消、分页和过期清理。
-- Modal 端到端用例：
-  1. Base T2VA：4 秒、16:9、20 步。
-  2. Base 首帧 FL2VA。
-  3. Base 尾帧 FL2VA。
-  4. Base 首尾帧 FL2VA。
-  5. Turbo T2VA：8 步。
-  6. Turbo 首帧 FL2VA：8 步。
-- 使用 `ffprobe` 验证输出为 MP4、H.264、24fps、768 短边、AAC 双声道 32kHz，并记录对齐后的实际帧数和时长。
-- 等待超过默认 60 秒后重新调用，确认 B300 已归零并可从 Volume 冷启动恢复。
-- 第一阶段完成标准：T2VA 和全部 FL2VA 组合均可通过统一异步 API 提交、轮询和下载，缩容或重新部署后权重与结果仍在 Modal 存储中。
-
-## 7. 第二阶段：Ref2VA 扩展
-
-只有第一阶段验收通过后才执行：
-
-1. 下载并持久化 Ref2VA 权重。
-2. 增加 `ref2va-base` GPU profile。
-3. 扩展素材上传至音频和视频。
-4. 支持图片参考、音频参考、图片加音频、视频参考和带音轨视频参考。
-5. 保持 Ref2VA 仅 Base，不加载 FL2VA Turbo LoRA。
-6. 完成参考素材顺序、提示词标签、视频偏移和同步音频测试。
-
-## 8. 依据
-
+- [SGLang MiniMax-H3 部署与 LoRA 文档](https://docs.sglang.io/cookbook/diffusion/MiniMax/MiniMax-H3)
 - [SGLang MiniMax-H3 支持矩阵](https://docs.sglang.io/docs/sglang-diffusion/compatibility_matrix)
-- [SGLang Diffusion OpenAI API](https://docs.sglang.io/docs/sglang-diffusion/api/openai_api)
-- [Modal Web Function 与异步轮询](https://modal.com/docs/guide/webhooks)
-- [Modal Volume](https://modal.com/docs/guide/volumes)
-- [Modal GPU 与 B300](https://modal.com/docs/guide/gpu)
+- [MiniMax H3 Hugging Face 仓库](https://huggingface.co/MiniMaxAI/MiniMax-H3)
+- [Modal 模型权重存储](https://modal.com/docs/guide/model-weights)
+- [Modal 异步 Job 模式](https://modal.com/docs/guide/job-queue)
+- [Modal Memory Snapshots](https://modal.com/docs/guide/memory-snapshots)
 
