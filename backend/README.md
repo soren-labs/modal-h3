@@ -26,6 +26,61 @@ persists SGLang, CUDA, Triton, TorchInductor, FlashInfer, and XDG small-file
 caches. SGLang's startup warmup is disabled, and its direct GPU weight loader
 reads the large shards from the model Volume only after restore.
 
+## Deploy from zero into a new Modal account
+
+Prerequisites: WSL/Linux, Git, `uv`, a Modal account with enough Volume quota
+for roughly 145GB of pinned model files, and B300 access if the optional
+readiness probe will be run. Authentication is intentionally performed outside
+the repository; tokens are never accepted by the bootstrap script or written
+to source files.
+
+From a fresh clone at the repository root:
+
+```bash
+uv sync --project backend --locked
+uv run --project backend modal token new
+# If the account has multiple profiles:
+uv run --project backend modal profile activate YOUR_PROFILE
+
+uv run --project backend python -m backend.bootstrap_modal
+```
+
+For a headless machine, set the token with Modal's CLI before bootstrap. Pass
+token values through the shell/environment or a secret manager, never commit
+them:
+
+```bash
+uv run --project backend modal token set \
+  --token-id "$MODAL_TOKEN_ID" \
+  --token-secret "$MODAL_TOKEN_SECRET" \
+  --profile YOUR_PROFILE
+uv run --project backend modal profile activate YOUR_PROFILE
+```
+
+The bootstrap is restartable and performs these gates in order:
+
+1. Verify the active Modal profile and token.
+2. Create `minimax-h3-models`, `minimax-h3-media`, and
+   `minimax-h3-compile-cache` through the App definition.
+3. Build and verify the pinned SGLang runtime without a GPU.
+4. Download only the pinned FL2VA tree and Turbo LoRA, using 32 and 8 parallel
+   workers respectively, then commit them to the model Volume.
+5. Verify critical files, shard counts, revisions, and total size.
+6. Deploy `minimax-h3-fl2va` with zero minimum containers.
+7. Archive only Git-controlled `backend/` source files under
+   `minimax-h3-models/deployments/<git-commit>`.
+
+The default flow does not allocate a B300. To deploy and immediately test a
+real cold start:
+
+```bash
+uv run --project backend python -m backend.bootstrap_modal --with-readiness
+```
+
+Useful resume flags are `--skip-runtime-check`, `--skip-model-prepare`, and
+`--skip-source-archive`. Model verification always runs before deployment, so a
+partial or incompatible model tree cannot silently produce a deployed App.
+
 ## Gate A commands
 
 Run from the repository root with the authenticated WSL Modal profile:

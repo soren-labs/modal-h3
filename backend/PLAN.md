@@ -30,6 +30,10 @@ CLI/import/scheduler 固定开销做 direct Diffusers A/B，不能通过扩大 s
   - Smoke/benchmark：执行固定测试并记录指标。
 - 使用 `uv` 管理本地环境，通过 `uv run modal ...` 使用现有 `~/.modal.toml` 凭据。
 - 不在仓库中保存 Modal、API 或 Hugging Face 密钥。
+- `python -m backend.bootstrap_modal` 是新 Modal 账号的唯一 bootstrap
+  入口：认证检查、Volume 创建、runtime 校验、固定 revision 下载、模型
+  校验、App 部署和源码归档必须按顺序完成。默认不申请 B300，只有显式
+  `--with-readiness` 才执行付费冷启动验证。
 
 ## 3. Phase 0 架构
 

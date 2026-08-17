@@ -15,11 +15,12 @@ from typing import Any, Literal
 
 import modal
 
-
-APP_NAME = "minimax-h3-fl2va"
-MODEL_VOLUME_NAME = "minimax-h3-models"
-MEDIA_VOLUME_NAME = "minimax-h3-media"
-COMPILE_VOLUME_NAME = "minimax-h3-compile-cache"
+from backend.constants import (
+    APP_NAME,
+    COMPILE_VOLUME_NAME,
+    MEDIA_VOLUME_NAME,
+    MODEL_VOLUME_NAME,
+)
 
 MODEL_MOUNT = Path("/models")
 MEDIA_MOUNT = Path("/media")
@@ -172,13 +173,21 @@ def _validate_model_tree(root: Path = MODEL_ROOT) -> dict[str, Any]:
             f"Expected at least 14 text encoder shards, found {len(text_encoder_shards)}"
         )
 
+    manifest = _read_json(root / ".modal-h3-manifest.json")
+    expected_manifest = _manifest_payload()
+    if manifest != expected_manifest:
+        raise RuntimeError(
+            "Model Volume manifest does not match the pinned deployment: "
+            f"expected={expected_manifest}, actual={manifest}"
+        )
+
     return {
         "model_root": str(root),
         "model_bytes": _directory_size(root),
         "lora_bytes": (LORA_ROOT / LORA_FILE).stat().st_size,
         "transformer_shards": len(transformer_shards),
         "text_encoder_shards": len(text_encoder_shards),
-        "manifest": _read_json(root / ".modal-h3-manifest.json"),
+        "manifest": manifest,
     }
 
 
