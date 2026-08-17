@@ -6,6 +6,7 @@ import os
 import shutil
 import signal
 import subprocess
+import sys
 import time
 import urllib.error
 import urllib.request
@@ -73,7 +74,8 @@ runtime_image = (
     modal.Image.from_registry(SGLANG_IMAGE)
     .entrypoint([])
     .apt_install("curl", "ffmpeg", "jq")
-    .uv_pip_install("httpx==0.28.1", "huggingface_hub==0.35.3")
+    # Keep the SGLang image's internally matched Transformers/Hub versions.
+    .uv_pip_install("httpx==0.28.1")
 )
 
 app = modal.App(APP_NAME)
@@ -260,6 +262,7 @@ def verify_models() -> dict[str, Any]:
 def verify_runtime() -> dict[str, Any]:
     """Pull/build the serving image and verify it before requesting a GPU."""
 
+    import importlib
     import platform
 
     import sglang
@@ -271,6 +274,27 @@ def verify_runtime() -> dict[str, Any]:
         capture_output=True,
         text=True,
     ).stdout.splitlines()[0]
+    multimodal_root = Path(sglang.__file__).parent / "multimodal_gen"
+    direct_import_error = None
+    try:
+        importlib.import_module(
+            "sglang.multimodal_gen.runtime.entrypoints.cli.serve"
+        )
+    except BaseException as exc:
+        direct_import_error = f"{type(exc).__name__}: {exc}"
+
+    isolated_import = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import sglang.multimodal_gen.runtime.entrypoints.cli.serve; "
+                "print('ok')"
+            ),
+        ],
+        capture_output=True,
+        text=True,
+    )
     return {
         "python": platform.python_version(),
         "sglang": str(getattr(sglang, "__version__", "unknown")),
@@ -278,6 +302,13 @@ def verify_runtime() -> dict[str, Any]:
         "torch_cuda": str(torch.version.cuda),
         "ffmpeg": ffmpeg_version,
         "image": SGLANG_IMAGE,
+        "multimodal_root": str(multimodal_root),
+        "multimodal_root_exists": multimodal_root.is_dir(),
+        "multimodal_init_exists": (multimodal_root / "__init__.py").is_file(),
+        "direct_import_error": direct_import_error,
+        "isolated_import_returncode": isolated_import.returncode,
+        "isolated_import_stdout": isolated_import.stdout.strip(),
+        "isolated_import_stderr": isolated_import.stderr.strip(),
     }
 
 
