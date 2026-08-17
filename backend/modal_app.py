@@ -1,5 +1,3 @@
-from __future__ import annotations
-
 import hashlib
 import json
 import os
@@ -21,11 +19,13 @@ import modal
 APP_NAME = "minimax-h3-fl2va"
 MODEL_VOLUME_NAME = "minimax-h3-models"
 MEDIA_VOLUME_NAME = "minimax-h3-media"
+COMPILE_VOLUME_NAME = "minimax-h3-compile-cache"
 
 MODEL_MOUNT = Path("/models")
 MEDIA_MOUNT = Path("/media")
 MODEL_ROOT = MODEL_MOUNT / "MiniMax-H3"
 LORA_ROOT = MODEL_MOUNT / "loras" / "minimax-h3-turbo"
+COMPILE_CACHE_MOUNT = Path("/modal-volumes/h3-compile-cache")
 
 MODEL_REPO = "MiniMaxAI/MiniMax-H3"
 MODEL_REVISION = "42ed227ee7df40d41602854ae760620d6eb651fe"
@@ -57,6 +57,9 @@ KEEP_WARM_SECONDS = int(os.environ.get("H3_KEEP_WARM_SECONDS", "600"))
 
 model_volume = modal.Volume.from_name(MODEL_VOLUME_NAME, create_if_missing=True)
 media_volume = modal.Volume.from_name(MEDIA_VOLUME_NAME, create_if_missing=True)
+compile_volume = modal.Volume.from_name(
+    COMPILE_VOLUME_NAME, create_if_missing=True
+)
 
 download_image = (
     modal.Image.debian_slim(python_version="3.12")
@@ -83,6 +86,7 @@ app = modal.App(APP_NAME)
 
 PresetName = Literal["base_reference", "base_fast", "turbo"]
 TaskName = Literal["t2va", "fl2va"]
+ModeName = Literal["base", "turbo"]
 
 
 @dataclass(frozen=True)
@@ -175,6 +179,30 @@ def _validate_model_tree(root: Path = MODEL_ROOT) -> dict[str, Any]:
         "transformer_shards": len(transformer_shards),
         "text_encoder_shards": len(text_encoder_shards),
         "manifest": _read_json(root / ".modal-h3-manifest.json"),
+    }
+
+
+def _validate_worker_model_tree(mode: ModeName, root: Path = MODEL_ROOT) -> dict[str, Any]:
+    """Fast startup validation that never walks or reads the large weight shards."""
+
+    required = [
+        root / "model_index.json",
+        root / "FL2VA" / "model_index.json",
+        root / "FL2VA" / "processor" / "preprocessor_config.json",
+        root / "FL2VA" / "text_encoder" / "model.safetensors.index.json",
+        root / "FL2VA" / "transformer" / "model.safetensors.index.json",
+        root / "FL2VA" / "video_vae" / "source" / "model.safetensors",
+        root / "FL2VA" / "audio_vae" / "model.safetensors",
+    ]
+    if mode == "turbo":
+        required.append(LORA_ROOT / LORA_FILE)
+    missing = [str(path) for path in required if not path.is_file()]
+    if missing:
+        raise RuntimeError(f"Model Volume is incomplete; missing: {missing}")
+    return {
+        "model_root": str(root),
+        "mode": mode,
+        "required_files": len(required),
     }
 
 
@@ -382,12 +410,76 @@ def _ffprobe(path: Path) -> dict[str, Any]:
     return json.loads(result.stdout)
 
 
+def _server_command(mode: ModeName) -> list[str]:
+    command = [
+        "sglang",
+        "serve",
+        "--model-path",
+        str(MODEL_ROOT),
+        "--model-variant",
+        "fl2va",
+        "--served-model-name",
+        "minimax-h3-fl2va",
+        "--num-gpus",
+        "1",
+        "--tp-size",
+        "1",
+        "--ulysses-degree",
+        "1",
+        "--performance-mode",
+        "speed",
+        "--direct-gpu-weight-loading",
+        "--warmup-mode",
+        "off",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        str(SGLANG_PORT),
+    ]
+    if mode == "turbo":
+        command.extend(
+            [
+                "--lora-path",
+                str(LORA_ROOT),
+                "--lora-weight-name",
+                LORA_FILE,
+                "--lora-nickname",
+                LORA_NICKNAME,
+                "--lora-scale",
+                "1.0",
+                "--lora-merge-mode",
+                "dynamic",
+            ]
+        )
+    return command
+
+
+def _configure_compile_cache_env() -> None:
+    """Redirect JIT caches only after Modal has mounted the cache Volume."""
+
+    values = {
+        "SGLANG_CACHE_DIR": COMPILE_CACHE_MOUNT / "sglang",
+        "SGLANG_DIFFUSION_CACHE_ROOT": COMPILE_CACHE_MOUNT / "sgl-diffusion",
+        "TORCHINDUCTOR_CACHE_DIR": COMPILE_CACHE_MOUNT / "inductor",
+        "TRITON_CACHE_DIR": COMPILE_CACHE_MOUNT / "triton",
+        "CUDA_CACHE_PATH": COMPILE_CACHE_MOUNT / "cuda",
+        "FLASHINFER_WORKSPACE_BASE": COMPILE_CACHE_MOUNT / "flashinfer",
+        "XDG_CACHE_HOME": COMPILE_CACHE_MOUNT / "xdg",
+    }
+    for key, path in values.items():
+        path.mkdir(parents=True, exist_ok=True)
+        os.environ[key] = str(path)
+    # Recommended by Modal for GPU snapshots involving TorchInductor.
+    os.environ["TORCHINDUCTOR_COMPILE_THREADS"] = "1"
+
+
 @app.cls(
     image=runtime_image,
     gpu=f"{GPU_TYPE}:{GPU_COUNT}",
     volumes={
         str(MODEL_MOUNT): model_volume.with_mount_options(read_only=True),
         str(MEDIA_MOUNT): media_volume,
+        str(COMPILE_CACHE_MOUNT): compile_volume,
     },
     cpu=WORKER_CPU_CORES,
     memory=WORKER_MEMORY_MIB,
@@ -397,77 +489,76 @@ def _ffprobe(path: Path) -> dict[str, Any]:
     scaledown_window=KEEP_WARM_SECONDS,
     startup_timeout=WORKER_STARTUP_TIMEOUT_SECONDS,
     timeout=WORKER_TIMEOUT_SECONDS,
+    enable_memory_snapshot=True,
 )
 class H3Worker:
-    @modal.enter()
-    def start(self) -> None:
-        _validate_model_tree()
-        self.started_at = time.time()
-        self.server_started_at = time.monotonic()
-        self.active_mode: str | None = None
+    mode: str = modal.parameter(default="base")
 
-        command = [
-            "sglang",
-            "serve",
-            "--model-path",
-            str(MODEL_ROOT),
-            "--model-variant",
-            "fl2va",
-            "--served-model-name",
-            "minimax-h3-fl2va",
-            "--num-gpus",
-            "1",
-            "--tp-size",
-            "1",
-            "--ulysses-degree",
-            "1",
-            "--performance-mode",
-            "speed",
-            "--host",
-            "127.0.0.1",
-            "--port",
-            str(SGLANG_PORT),
-            "--lora-path",
-            str(LORA_ROOT),
-            "--lora-weight-name",
-            LORA_FILE,
-            "--lora-nickname",
-            LORA_NICKNAME,
-            "--lora-scale",
-            "1.0",
-            "--lora-merge-mode",
-            "dynamic",
-        ]
-        print("Starting SGLang:", " ".join(command), flush=True)
+    @modal.enter(snap=True)
+    def snapshot_small_runtime(self) -> None:
+        """Snapshot imports/metadata only; model weights remain exclusively on Volume."""
+
+        if self.mode not in ("base", "turbo"):
+            raise ValueError("mode must be base or turbo")
+        self.snapshot_build_started_at = time.time()
+        build_started = time.monotonic()
+
+        # These imports consist of many small Python/shared-library files. Keeping
+        # their CPU state in the snapshot avoids placing any safetensors weights in
+        # it and, crucially, performs no torch.cuda operation before restoration.
+        import importlib.metadata
+
+        import sglang
+
+        distribution_versions: dict[str, str] = {}
+        for name in ("torch", "transformers", "diffusers", "sglang"):
+            try:
+                distribution_versions[name] = importlib.metadata.version(name)
+            except importlib.metadata.PackageNotFoundError:
+                distribution_versions[name] = "not-installed"
+        self.snapshot_runtime = {
+            "sglang": str(getattr(sglang, "__version__", "unknown")),
+            "python": sys.version.split()[0],
+            "distributions": distribution_versions,
+        }
+        self.snapshot_build_seconds = time.monotonic() - build_started
+        print(
+            f"Small-file CPU snapshot ready: mode={self.mode} "
+            f"build_seconds={self.snapshot_build_seconds:.3f}",
+            flush=True,
+        )
+
+    @modal.enter(snap=False)
+    def load_weights_from_volume(self) -> None:
+        load_started = time.monotonic()
+        self.container_started_at = time.time()
+        self.model_validation = _validate_worker_model_tree(self.mode)
+        _configure_compile_cache_env()
+        command = _server_command(self.mode)
+        print("Starting SGLang from Volume weights:", " ".join(command), flush=True)
         self.proc = subprocess.Popen(command, start_new_session=True)
         _wait_for_server(self.proc, WORKER_STARTUP_TIMEOUT_SECONDS - 60)
-        self.sglang_ready_seconds = time.monotonic() - self.server_started_at
-        self._set_mode("base")
+        self.volume_load_seconds = time.monotonic() - load_started
+        compile_volume.commit()
+        print(
+            f"Volume-backed worker ready: mode={self.mode} "
+            f"load_seconds={self.volume_load_seconds:.3f}",
+            flush=True,
+        )
 
-    def _set_mode(self, mode: Literal["base", "turbo"]) -> None:
-        if self.active_mode == mode:
-            return
-        if mode == "base":
-            try:
-                _http_json("POST", "/v1/unmerge_lora_weights", {}, timeout=10 * 60)
-            except RuntimeError as exc:
-                # A freshly started dynamic server may already be unmerged.
-                if "no" not in str(exc).lower() and "not" not in str(exc).lower():
-                    raise
-        else:
-            _http_json(
-                "POST",
-                "/v1/set_lora",
-                {
-                    "lora_nickname": LORA_NICKNAME,
-                    "lora_path": str(LORA_ROOT),
-                    "target": "all",
-                    "strength": 1.0,
-                    "merge_mode": "dynamic",
-                },
-                timeout=10 * 60,
-            )
-        self.active_mode = mode
+    @modal.method()
+    def readiness(self) -> dict[str, Any]:
+        return {
+            "mode": self.mode,
+            "healthy": _server_is_healthy(),
+            "container_started_at": self.container_started_at,
+            "snapshot_build_started_at": self.snapshot_build_started_at,
+            "snapshot_build_seconds": self.snapshot_build_seconds,
+            "volume_load_seconds": self.volume_load_seconds,
+            "model_validation": self.model_validation,
+            "snapshot_runtime": self.snapshot_runtime,
+            "compile_cache_mount": str(COMPILE_CACHE_MOUNT),
+        }
 
     @modal.method()
     def generate(
@@ -494,7 +585,11 @@ class H3Worker:
             raise ValueError("fl2va requires a first frame, last frame, or both")
 
         preset = PRESETS[preset_name]
-        self._set_mode(preset.mode)
+        if preset.mode != self.mode:
+            raise ValueError(
+                f"preset {preset_name!r} requires mode={preset.mode!r}; "
+                f"this worker is mode={self.mode!r}"
+            )
 
         conditions: list[dict[str, Any]] = []
         if first_frame:
@@ -573,8 +668,10 @@ class H3Worker:
             "prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest(),
             "conditions": conditions,
             "request_seconds": time.monotonic() - request_started,
-            "container_started_at": self.started_at,
-            "sglang_ready_seconds": self.sglang_ready_seconds,
+            "worker_mode": self.mode,
+            "container_started_at": self.container_started_at,
+            "snapshot_build_seconds": self.snapshot_build_seconds,
+            "volume_load_seconds": self.volume_load_seconds,
             "output": {
                 "path": str(output_path.relative_to(MEDIA_MOUNT)),
                 "bytes": output_path.stat().st_size,
@@ -591,7 +688,9 @@ class H3Worker:
 
     @modal.exit()
     def stop(self) -> None:
-        if not hasattr(self, "proc") or self.proc.poll() is not None:
+        if not hasattr(self, "proc"):
+            return
+        if self.proc.poll() is not None:
             return
         os.killpg(self.proc.pid, signal.SIGTERM)
         try:
@@ -603,6 +702,7 @@ class H3Worker:
 @app.local_entrypoint()
 def main(
     action: str = "status",
+    mode: str = "base",
     preset: str = "base_reference",
     task: str = "t2va",
     prompt: str = (
@@ -619,8 +719,14 @@ def main(
         print(json.dumps(verify_models.remote(), indent=2, sort_keys=True))
     elif action == "verify-runtime":
         print(json.dumps(verify_runtime.remote(), indent=2, sort_keys=True))
+    elif action == "readiness":
+        print(
+            json.dumps(
+                H3Worker(mode=mode).readiness.remote(), indent=2, sort_keys=True
+            )
+        )
     elif action == "generate":
-        result = H3Worker().generate.remote(
+        result = H3Worker(mode=mode).generate.remote(
             preset_name=preset,
             task=task,
             prompt=prompt,
@@ -636,6 +742,7 @@ def main(
                     "app": APP_NAME,
                     "model_volume": MODEL_VOLUME_NAME,
                     "media_volume": MEDIA_VOLUME_NAME,
+                    "compile_volume": COMPILE_VOLUME_NAME,
                     "gpu": f"{GPU_TYPE}:{GPU_COUNT}",
                     "cpu": WORKER_CPU_CORES,
                     "memory_mib": WORKER_MEMORY_MIB,
@@ -649,5 +756,6 @@ def main(
         )
     else:
         raise ValueError(
-            "action must be status, prepare, verify-models, verify-runtime, or generate"
+            "action must be status, prepare, verify-models, verify-runtime, "
+            "readiness, or generate"
         )

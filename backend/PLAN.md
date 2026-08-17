@@ -4,7 +4,14 @@
 
 第一版先把问题收敛为：
 
-> 在 Modal 上使用单张 B300、单个 SGLang Server 和一份 FL2VA 权重，可靠跑通 MiniMax H3 Base 与 Turbo，并测清冷启动、显存、速度和输出质量。
+> 在 Modal 上使用单张 B300 和一份 FL2VA 权重，可靠跑通 MiniMax H3 Base 与 Turbo，并将 Base 的 snapshot 冷启动争取压到 3 分钟以内。
+
+第一轮实测（2026-08-17）：Base 恢复后启动从 630.61 秒降至
+310.31 秒，下降 50.8%，但尚未达到 180 秒。轻量 CPU snapshot 构建
+67.65 秒且不含权重；SGLang warmup 已关闭，Base 不加载 LoRA，并启用
+Volume 到 GPU 的直接权重加载。下一轮必须针对约 163 秒的 SGLang
+CLI/import/scheduler 固定开销做 direct Diffusers A/B，不能通过扩大 snapshot
+来掩盖该开销。
 
 第一版分为两个连续里程碑：
 
@@ -30,19 +37,18 @@
 modal run / smoke cases
           │
           ▼
-  H3Worker @modal.cls
+  H3Worker(mode=base|turbo)
           │
        1× B300
           │
- @modal.enter() 启动一次
+ 小文件 CPU Snapshot 恢复
           │
  SGLang + MiniMax-H3 FL2VA
           │
-   Larry LoRA dynamic mode
-       ┌──┴──┐
-       │     │
-     Base  Turbo
-    LoRA关  LoRA开
+       ┌──────┴──────┐
+       │             │
+ Base 独立池     Turbo 独立池
+ 不构造 LoRA     dynamic LoRA
        └──┬──┘
           │
        MP4 输出
@@ -50,16 +56,15 @@ modal run / smoke cases
   minimax-h3-media Volume
 ```
 
-### 单一 Worker
+### 参数化 Worker 与 Snapshot
 
-- 只创建一个 `H3Worker` 自动伸缩池，不拆分 `fl2va-base` 和 `fl2va-turbo`。
-- Worker 使用 `gpu="B300"`、单输入并发、`max_containers=1`、`min_containers=0`。
-- `@modal.enter()` 在容器冷启动时启动一次 localhost SGLang Server，完成健康检查后才接受生成调用。
-- Base 和 Turbo 请求串行执行，避免 LoRA 全局状态切换发生竞态。
-- Worker 每次请求前显式设置目标状态：
-  - Base：停用 Larry LoRA。
-  - Turbo：启用 Larry LoRA，`lora_scale=1.0`，使用 dynamic merge mode。
-- 只有 benchmark 证明 dynamic LoRA 开销不可接受，才考虑将 Base/Turbo 拆为独立池。
+- `H3Worker` 使用 `mode=base|turbo` 参数形成两个独立自动伸缩池，每个池均为 `max_containers=1`、`min_containers=0`。
+- Base 启动命令完全不传 LoRA 参数，避免每次冷启动转换 266 层；Turbo 继续使用 dynamic LoRA，离线 merge 留到 parity test 后处理。
+- `@modal.enter(snap=True)` 只保存 Python 依赖导入和运行时元数据；禁止读取 safetensors、调用 CUDA 或把模型搬入 CPU snapshot。
+- `@modal.enter(snap=False)` 恢复后才从只读模型 Volume 加载权重并启动 SGLang，健康检查通过后才接受请求。
+- 第一轮禁用 GPU snapshot；实验表明在加载权重前深度导入 SGLang 仍可能留下不可恢复的 native/CUDA 状态。后续若重新验证，只允许保存编译内核等小状态，不能包含 120GB 级权重。
+- 使用独立 `minimax-h3-compile-cache` Volume 持久化 SGLang、CUDA、Triton、TorchInductor 和 FlashInfer 缓存。
+- snapshot 基准必须调用已部署 App；`modal run` 的临时 App 不支持 Memory Snapshot，不能作为验收数据。
 
 ### 固定运行版本
 
@@ -68,7 +73,7 @@ modal run / smoke cases
 - H3：`MiniMaxAI/MiniMax-H3@42ed227ee7df40d41602854ae760620d6eb651fe`。
 - Turbo LoRA：`larryvrh/MiniMax-H3-Turbo-Lora@43a74557ac3f6539db8e0f2a959d03feb7a81480`。
 - LoRA 文件：`minimax_h3_turbo_v4_step600_ema.safetensors`。
-- 第一版保持 BF16/FP32 Base，不启用 FP8、FSDP、`quality=high` 或 GPU Memory Snapshot。
+- 第一版保持 BF16/FP32 Base，不启用 FP8、FSDP 或 `quality=high`；第一轮冷启动优化使用轻量 CPU snapshot 和持久化小文件编译缓存。
 
 ## 4. 模型 Volume
 
@@ -105,6 +110,7 @@ Modal 存储：
 
 - `minimax-h3-models`：永久保存模型、LoRA 和必要缓存，Worker 只读挂载。
 - `minimax-h3-media`：保存 Phase 0 输入图片、输出 MP4 和 benchmark JSON。
+- `minimax-h3-compile-cache`：保存跨冷启动复用的编译产物。
 - Phase 0 不创建 Modal Dict，也不实现自动 TTL 清理。
 
 模型准备任务必须：
@@ -191,7 +197,7 @@ Phase 0 通过标准：
 - 单 B300 成功完成 `base_reference` T2VA。
 - Base 首帧 FL2VA、Turbo T2VA、Turbo 首帧 FL2VA 均成功。
 - 输出为 MP4/H.264、24fps、768 短边，并包含 AAC 双声道 32kHz 音频。
-- Base 请求前后关闭 LoRA、Turbo 请求启用 LoRA，连续交替调用不串状态。
+- Base Worker 不加载 LoRA；Turbo Worker 只接受 Turbo preset，两个池不共享可变 LoRA 状态。
 - 同 seed、同 preset 的重复请求行为可复现到 SGLang 能保证的范围。
 - 记录一次冷启动和至少一次同容器 warm inference。
 
@@ -266,4 +272,3 @@ Phase 0 测试时显式传值。完成 cold/warm benchmark 后，根据“权重
 - [Modal 模型权重存储](https://modal.com/docs/guide/model-weights)
 - [Modal 异步 Job 模式](https://modal.com/docs/guide/job-queue)
 - [Modal Memory Snapshots](https://modal.com/docs/guide/memory-snapshots)
-
