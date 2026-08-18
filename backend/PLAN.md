@@ -24,6 +24,48 @@ CLI/import/scheduler 固定开销做 direct Diffusers A/B，不能通过扩大 s
 与 fork 复用，理论上能把 SGLang 的固定 import/CLI 开销从每次冷启动中
 消除。尚未执行 GPU 全流程验证，B300 端到端冷启动优化待测。
 
+第三轮（2026-08-18）：在不把 120GB 权重打进 snapshot 的前提下，落地 fork
+分阶段计时、Volume 并行预取，以及 Direct 路径的 CPU 可行性，再部署后启动
+一次 B300 A/B（只跑 `readiness`，不出片）。
+
+CPU Volume IO（8 核 / 32GiB 容器，无 GPU）：
+
+- Transformer 13 个分片、66.28 GiB，1 线程冷读 265.88 秒（0.23 GiB/s）
+- 同文件 8 / 16 线程分别为 2.73 秒和 1.57 秒，但这是 page cache 已热，不能
+  当作远程 Volume 峰值
+- 全部 FL2VA 29 个分片、144.02 GiB，16 线程 93.03 秒（1.44 GiB/s）；其中
+  Transformer 已热，新增约 78 GiB 组件读盘仍在 1–2 GiB/s 量级
+
+CPU Direct 路径（pinned SGLang nightly，无 GPU，不构造 pipeline）：
+
+- `sglang serve` / `launch_server`：会提到 scheduler 并 `Process()` 拉起子进程
+- `DiffGenerator.from_pretrained(local_mode=True)`：会 `_start_local_server_if_needed()`，
+  本地 server 同样 `Process()`，**不能**当成 63 秒 Scheduler 税的替代
+- `diffusers.ModularPipeline` 可导入（0.37.0），import 后 `cuda_initialized=false`，
+  且不走 SGLang scheduler；但当前镜像 **没有 MiniMax H3 export**，不能直接
+  `from_pretrained(..., workflow="fl2va")`
+
+代码：`H3Worker` restore 后与 SGLang fork **并行**预取 safetensors 到 page cache；
+开关是 compile-cache Volume 上的 `h3_prefetch_weights`（避免拆成两个 GPU 池）。
+`readiness` 现在返回 `fork_restore`、`startup_phases`、`prefetch_stats`。
+
+GPU 上第一次把内层 SGLang worker 也 `fork` 会触发
+`Cannot re-initialize CUDA in forked subprocess`。已改为：外层 Modal→SGLang
+server 仍 fork 以继承 import，内层 `sglang-diffusionWorker` 用 `spawn`。
+
+B300 A/B（2026-08-18，只跑 `readiness`，测完已停容器）：
+
+| 调用 | 条件 | restore→healthy | CLI/import | 客户端 wall |
+| --- | --- | ---: | ---: | ---: |
+| 1 | 新建 snapshot + prefetch off | 219.23s | 8.79s | 498.68s（含 snapshot 141.87s 与调度） |
+| 2 | snapshot restore + prefetch on | **174.94s** | 5.04s | 197.19s（含调度） |
+
+- 两次 `serving_runtime_inherited=true`。原先约 100s 的 CLI/import 降到 5–9s。
+- prefetch 在 B300 上 16 线程读完 144.02 GiB / 29 个分片，用时 34.05s（3.94 GiB/s），
+  与 SGLang 启动重叠。
+- restore→healthy **174.94s ≤ 180s**。本轮停在 fork + prefetch，**不做 Direct Diffusers**。
+- 客户端 wall 仍约 197s，多出来的是 B300 调度/restore，不计入 180s 验收口径。
+
 第一版分为两个连续里程碑：
 
 - **Phase 0：推理验证。** 不做公开 FastAPI，只通过 `modal run` 调用 Worker 完成标准基准和 FL2VA 测试。

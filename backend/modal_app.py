@@ -1,5 +1,6 @@
 import hashlib
 import importlib
+import inspect
 import multiprocessing
 import json
 import os
@@ -8,6 +9,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -18,6 +20,17 @@ from typing import Any, Literal
 
 import modal
 
+from backend.cold_start_opt import (
+    PREFETCH_FLAG_NAME,
+    SGLANG_STARTUP_LOG,
+    TeeStream,
+    measure_raw_io,
+    parse_startup_log,
+    prefetch_enabled,
+    prefetch_model_shards,
+    prefetch_workers,
+    write_prefetch_flag,
+)
 from backend.constants import (
     APP_NAME,
     COMPILE_VOLUME_NAME,
@@ -30,6 +43,7 @@ MEDIA_MOUNT = Path("/media")
 MODEL_ROOT = MODEL_MOUNT / "MiniMax-H3"
 LORA_ROOT = MODEL_MOUNT / "loras" / "minimax-h3-turbo"
 COMPILE_CACHE_MOUNT = Path("/modal-volumes/h3-compile-cache")
+PREFETCH_FLAG_PATH = COMPILE_CACHE_MOUNT / PREFETCH_FLAG_NAME
 
 MODEL_REPO = "MiniMaxAI/MiniMax-H3"
 MODEL_REVISION = "42ed227ee7df40d41602854ae760620d6eb651fe"
@@ -427,6 +441,166 @@ def profile_startup_cpu() -> str:
     return json.dumps(result)
 
 
+@app.function(
+    image=download_image,
+    volumes={str(MODEL_MOUNT): model_volume.with_mount_options(read_only=True)},
+    cpu=8.0,
+    memory=32 * 1024,
+    timeout=30 * 60,
+)
+def profile_weight_io_cpu() -> dict[str, Any]:
+    """Concurrent safetensors reads against the model Volume. No CUDA, no torch.load."""
+
+    return measure_raw_io(MODEL_ROOT, worker_counts=(1, 8, 16))
+
+
+@app.function(
+    image=runtime_image,
+    cpu=4.0,
+    memory=16 * 1024,
+    timeout=15 * 60,
+)
+def profile_direct_runtime_cpu() -> dict[str, Any]:
+    """Inspect in-process H3 entrypoints without constructing a pipeline or using a GPU."""
+
+    import torch
+
+    result: dict[str, Any] = {
+        "cuda_available": bool(torch.cuda.is_available()),
+        "cuda_initialized_before": bool(torch.cuda.is_initialized()),
+        "sglang_serve": {},
+        "diffgenerator": {},
+        "modular_pipeline": {},
+    }
+
+    try:
+        from sglang.multimodal_gen.runtime import launch_server
+
+        serve_source = inspect.getsource(launch_server)
+        result["sglang_serve"] = {
+            "importable": True,
+            "module": getattr(launch_server, "__name__", "launch_server"),
+            "spawns_process": "Process(" in serve_source or "mp.Process" in serve_source,
+            "mentions_scheduler": "scheduler" in serve_source.lower(),
+            "has_dispatch_launch": hasattr(launch_server, "dispatch_launch"),
+        }
+        if hasattr(launch_server, "dispatch_launch"):
+            dispatch_source = inspect.getsource(launch_server.dispatch_launch)
+            result["sglang_serve"]["dispatch_spawns_process"] = (
+                "Process(" in dispatch_source or "mp.Process" in dispatch_source
+            )
+            result["sglang_serve"]["dispatch_mentions_scheduler"] = (
+                "scheduler" in dispatch_source.lower()
+            )
+    except Exception as exc:  # noqa: BLE001
+        result["sglang_serve"] = {
+            "importable": False,
+            "error": f"{type(exc).__name__}: {exc}",
+        }
+
+    try:
+        from sglang.multimodal_gen.runtime.entrypoints.diffusion_generator import (
+            DiffGenerator,
+        )
+
+        from_pretrained_src = inspect.getsource(DiffGenerator.from_pretrained)
+        from_server_args_src = inspect.getsource(DiffGenerator.from_server_args)
+        start_src = ""
+        if hasattr(DiffGenerator, "_start_local_server_if_needed"):
+            start_src = inspect.getsource(DiffGenerator._start_local_server_if_needed)
+        result["diffgenerator"] = {
+            "importable": True,
+            "from_pretrained_kwargs": list(
+                inspect.signature(DiffGenerator.from_pretrained).parameters
+            ),
+            "local_mode_default": inspect.signature(
+                DiffGenerator.from_pretrained
+            ).parameters.get("local_mode"),
+            "starts_local_scheduler": (
+                "_start_local_server_if_needed" in from_pretrained_src
+                or "_start_local_server_if_needed" in from_server_args_src
+            ),
+            "local_server_spawns_process": (
+                "Process(" in start_src or "mp.Process" in start_src
+            ),
+            "cuda_initialized_after_import": bool(torch.cuda.is_initialized()),
+        }
+        param = result["diffgenerator"]["local_mode_default"]
+        if param is not None:
+            result["diffgenerator"]["local_mode_default"] = param.default
+    except Exception as exc:  # noqa: BLE001
+        result["diffgenerator"] = {
+            "importable": False,
+            "error": f"{type(exc).__name__}: {exc}",
+            "cuda_initialized_after_import": bool(torch.cuda.is_initialized()),
+        }
+
+    try:
+        import diffusers
+
+        modular_cls = getattr(diffusers, "ModularPipeline", None)
+        h3_names = [
+            name
+            for name in dir(diffusers)
+            if "MiniMax" in name or "H3" in name
+        ]
+        result["modular_pipeline"] = {
+            "importable": modular_cls is not None,
+            "diffusers_version": getattr(diffusers, "__version__", "unknown"),
+            "has_modular_pipeline": modular_cls is not None,
+            "minimax_h3_exports": h3_names,
+            "spawns_sglang_scheduler": False,
+            "cuda_initialized_after_import": bool(torch.cuda.is_initialized()),
+        }
+        if modular_cls is not None:
+            from_pretrained = getattr(modular_cls, "from_pretrained", None)
+            result["modular_pipeline"]["from_pretrained"] = from_pretrained is not None
+            if from_pretrained is not None:
+                result["modular_pipeline"]["from_pretrained_params"] = list(
+                    inspect.signature(from_pretrained).parameters
+                )
+    except Exception as exc:  # noqa: BLE001
+        result["modular_pipeline"] = {
+            "importable": False,
+            "error": f"{type(exc).__name__}: {exc}",
+            "cuda_initialized_after_import": bool(torch.cuda.is_initialized()),
+        }
+
+    result["cuda_initialized_after"] = bool(torch.cuda.is_initialized())
+    result["conclusion"] = {
+        "sglang_serve_has_scheduler_tax": bool(
+            result.get("sglang_serve", {}).get("mentions_scheduler")
+            or result.get("sglang_serve", {}).get("dispatch_mentions_scheduler")
+        ),
+        "diffgenerator_skips_scheduler": not bool(
+            result.get("diffgenerator", {}).get("starts_local_scheduler")
+        ),
+        "modular_pipeline_skips_sglang_scheduler": bool(
+            result.get("modular_pipeline", {}).get("has_modular_pipeline")
+        ),
+    }
+    return result
+
+
+@app.function(
+    image=download_image,
+    volumes={str(COMPILE_CACHE_MOUNT): compile_volume},
+    cpu=0.125,
+    memory=512,
+    timeout=60,
+)
+def set_prefetch_flag(enabled: bool = False) -> dict[str, Any]:
+    """Toggle page-cache prefetch for the next H3Worker cold start without splitting GPU pools."""
+
+    write_prefetch_flag(PREFETCH_FLAG_PATH, enabled)
+    compile_volume.commit()
+    return {
+        "path": str(PREFETCH_FLAG_PATH),
+        "enabled": enabled,
+        "value": PREFETCH_FLAG_PATH.read_text(encoding="utf-8").strip(),
+    }
+
+
 def _http_json(
     method: str,
     path: str,
@@ -470,20 +644,51 @@ def _wait_for_server(proc: subprocess.Popen[Any], timeout: float) -> None:
     raise TimeoutError(f"SGLang did not become healthy within {timeout:.0f}s")
 
 
+def _collect_startup_phases(
+    log_path: Path, seen: dict[str, dict[str, Any]], origin: float
+) -> dict[str, Any]:
+    if not log_path.is_file():
+        return parse_startup_log("")
+    parsed = parse_startup_log(log_path.read_text(errors="replace"))
+    elapsed = time.monotonic() - origin
+    for name, info in parsed.get("phases", {}).items():
+        if name not in seen:
+            record = dict(info)
+            if record.get("seconds") is None:
+                record["seconds"] = elapsed
+            seen[name] = record
+    parsed["phases"] = seen
+    return parsed
+
+
 def _wait_for_server_process(
-    proc: multiprocessing.Process, timeout: float
-) -> None:
-    deadline = time.monotonic() + timeout
+    proc: multiprocessing.Process,
+    timeout: float,
+    log_path: Path | None = None,
+) -> dict[str, Any]:
+    started = time.monotonic()
+    deadline = started + timeout
+    seen: dict[str, dict[str, Any]] = {}
+    parsed: dict[str, Any] = {"phases": seen}
     while time.monotonic() < deadline:
         proc.join(timeout=0)
         if proc.exitcode is not None:
             raise RuntimeError(
                 f"SGLang exited with code {proc.exitcode} before becoming healthy"
             )
+        if log_path is not None:
+            parsed = _collect_startup_phases(log_path, seen, started)
         if _server_is_healthy():
-            return
+            parsed["health_ready_seconds"] = time.monotonic() - started
+            parsed["phases"] = seen
+            return parsed
         time.sleep(0.5)
-    raise TimeoutError(f"SGLang did not become healthy within {timeout:.0f}s")
+    if log_path is not None:
+        parsed = _collect_startup_phases(log_path, seen, started)
+    raise TimeoutError(
+        f"SGLang did not become healthy within {timeout:.0f}s; "
+        f"phases={sorted(seen)}"
+    )
 
 
 def _sha256(path: Path) -> str:
@@ -614,14 +819,57 @@ def _import_serving_runtime() -> float:
     return time.perf_counter() - started
 
 
-def _run_sglang_server_process(argument_values: list[str]) -> None:
-    """Run SGLang in a process that inherits snapshot-time Python imports."""
+def _run_sglang_server_process(argument_values: list[str], log_path: str) -> None:
+    """Run SGLang in a process that inherited snapshot-time Python imports.
+
+    The Modal parent forks this process so serving-runtime modules stay in
+    memory. Inner SGLang GPU workers must then spawn: the server process may
+    touch CUDA before it creates `sglang-diffusionWorker-*`, and forking after
+    CUDA init raises 'Cannot re-initialize CUDA in forked subprocess'.
+    """
 
     os.setsid()
-    multiprocessing.set_start_method("fork", force=True)
+    child_started = time.perf_counter()
+    log_file = open(log_path, "a", buffering=1)  # noqa: SIM115
+    sys.stdout = TeeStream(sys.__stdout__, log_file)
+    sys.stderr = TeeStream(sys.__stderr__, log_file)
+    multiprocessing.set_start_method("spawn", force=True)
+
+    print(
+        json.dumps(
+            {
+                "phase": "fork_child_start",
+                "seconds": 0.0,
+                "pid": os.getpid(),
+                "ppid": os.getppid(),
+                "serving_runtime_inherited": SERVING_RUNTIME_MODULE in sys.modules,
+                "mp_start_method": multiprocessing.get_start_method(),
+            }
+        ),
+        flush=True,
+    )
     from sglang.multimodal_gen.runtime import launch_server
 
     server_args = _prepare_server_args_from_values(argument_values)
+    print(
+        json.dumps(
+            {
+                "phase": "cli_import_done",
+                "seconds": time.perf_counter() - child_started,
+                "serving_runtime_inherited": SERVING_RUNTIME_MODULE in sys.modules,
+            }
+        ),
+        flush=True,
+    )
+    print(
+        json.dumps(
+            {
+                "phase": "dispatch_launch",
+                "seconds": time.perf_counter() - child_started,
+            }
+        ),
+        flush=True,
+    )
     launch_server.dispatch_launch(server_args)
 
 
@@ -698,20 +946,63 @@ class H3Worker:
             "model_root": str(MODEL_ROOT),
             "mode": self.mode,
         }
+        self.fork_restore = {
+            "serving_runtime_preloaded": SERVING_RUNTIME_MODULE in sys.modules,
+            "prefetch_enabled": prefetch_enabled(PREFETCH_FLAG_PATH),
+            "prefetch_workers": prefetch_workers(),
+        }
         command = _server_command(self.mode)
         print("Starting SGLang from Volume weights:", " ".join(command), flush=True)
+        print(
+            json.dumps({"phase": "parent_restore", **self.fork_restore}),
+            flush=True,
+        )
+
+        prefetch_result: dict[str, Any] = {}
+        prefetch_thread: threading.Thread | None = None
+        if self.fork_restore["prefetch_enabled"]:
+            def _run_prefetch() -> None:
+                prefetch_result.update(
+                    prefetch_model_shards(
+                        MODEL_ROOT, workers=int(self.fork_restore["prefetch_workers"])
+                    )
+                )
+
+            prefetch_thread = threading.Thread(
+                target=_run_prefetch,
+                name="h3-weight-prefetch",
+                daemon=True,
+            )
+            prefetch_thread.start()
+            print(
+                f"Weight prefetch started with {self.fork_restore['prefetch_workers']} threads",
+                flush=True,
+            )
+
+        if SGLANG_STARTUP_LOG.exists():
+            SGLANG_STARTUP_LOG.unlink()
         self.proc = multiprocessing.get_context("fork").Process(
             target=_run_sglang_server_process,
-            args=(self.server_argument_values,),
+            args=(self.server_argument_values, str(SGLANG_STARTUP_LOG)),
             name="sglang-fl2va-server",
         )
         self.proc.start()
-        _wait_for_server_process(self.proc, WORKER_STARTUP_TIMEOUT_SECONDS - 60)
+        self.startup_phases = _wait_for_server_process(
+            self.proc,
+            WORKER_STARTUP_TIMEOUT_SECONDS - 60,
+            log_path=SGLANG_STARTUP_LOG,
+        )
+        if prefetch_thread is not None:
+            prefetch_thread.join(timeout=30)
+            self.prefetch_stats = prefetch_result
+        else:
+            self.prefetch_stats = {"enabled": False}
         self.volume_load_seconds = time.monotonic() - load_started
         compile_volume.commit()
         print(
             f"Volume-backed worker ready: mode={self.mode} "
-            f"load_seconds={self.volume_load_seconds:.3f}",
+            f"load_seconds={self.volume_load_seconds:.3f} "
+            f"prefetch={self.fork_restore['prefetch_enabled']}",
             flush=True,
         )
 
@@ -726,6 +1017,9 @@ class H3Worker:
             "volume_load_seconds": self.volume_load_seconds,
             "model_validation": self.model_validation,
             "snapshot_runtime": self.snapshot_runtime,
+            "fork_restore": getattr(self, "fork_restore", {}),
+            "startup_phases": getattr(self, "startup_phases", {}),
+            "prefetch_stats": getattr(self, "prefetch_stats", {}),
             "compile_cache_mount": str(COMPILE_CACHE_MOUNT),
         }
 
@@ -925,6 +1219,13 @@ def main(
         print(json.dumps(verify_runtime.remote(), indent=2, sort_keys=True))
     elif action == "profile-startup-cpu":
         print(json.dumps(profile_startup_cpu.remote(), indent=2, sort_keys=True))
+    elif action == "profile-weight-io":
+        print(json.dumps(profile_weight_io_cpu.remote(), indent=2, sort_keys=True))
+    elif action == "profile-direct-runtime":
+        print(json.dumps(profile_direct_runtime_cpu.remote(), indent=2, sort_keys=True))
+    elif action == "set-prefetch-flag":
+        enabled = os.environ.get("H3_PREFETCH_WEIGHTS", "0") in {"1", "true", "TRUE"}
+        print(json.dumps(set_prefetch_flag.remote(enabled), indent=2, sort_keys=True))
     elif action == "probe-snapshot":
         print(
             json.dumps(
@@ -969,5 +1270,6 @@ def main(
     else:
         raise ValueError(
             "action must be status, prepare, verify-models, verify-runtime, "
-            "profile-startup-cpu, probe-snapshot, readiness, or generate"
+            "profile-startup-cpu, profile-weight-io, profile-direct-runtime, "
+            "set-prefetch-flag, probe-snapshot, readiness, or generate"
         )

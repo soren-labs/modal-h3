@@ -109,7 +109,9 @@ uv run --project backend python -m backend.benchmark_cold_start --mode base
 The first call creates the lightweight CPU snapshot. A valid optimized
 cold-start measurement must confirm snapshot restoration and report both
 `volume_load_seconds` and client wall time. Weight loading is deliberately part
-of this measurement because weights are not stored in the snapshot.
+of this measurement because weights are not stored in the snapshot. The
+readiness payload now also includes `fork_restore`, `startup_phases`, and
+`prefetch_stats`.
 
 First-round Base result on B300 (2026-08-17):
 
@@ -119,10 +121,46 @@ First-round Base result on B300 (2026-08-17):
 - Previous no-optimization SGLang startup: 630.61 seconds
 
 This is a 50.8% reduction in the comparable server startup measurement, but it
-does not meet the 180-second target. The remaining SGLang CLI/import and
-scheduler startup alone take about 163 seconds before the model components are
-loaded. A direct in-process/Diffusers A/B path is the next optimization gate;
-the failed deep GPU-runtime snapshot experiment is not deployed.
+does not meet the 180-second target.
+
+Third-round CPU probes (2026-08-18), no GPU:
+
+- Concurrent Volume reads of all 29 FL2VA safetensors (144.02 GiB) at 16 threads:
+  93.03 seconds, 1.44 GiB/s. Sequential 1-thread Transformer reads on the small
+  CPU container were 265.88 seconds and are not a B300 estimate.
+- `DiffGenerator` still starts a local scheduler process. HuggingFace
+  `ModularPipeline` does not, but this pinned SGLang image's Diffusers 0.37.0
+  has no MiniMax H3 exports, so Direct Diffusers is not runnable yet.
+
+After deploy, page-cache prefetch is toggled on the compile-cache Volume so
+Base/Turbo still share one GPU pool. Sequential A/B (prefetch off, stop the
+container, prefetch on), readiness only:
+
+```bash
+H3_KEEP_WARM_SECONDS=20 uvx modal deploy -m backend.modal_app
+PYTHONPATH=. uv run --project backend python -m backend.benchmark_cold_start \
+  --mode base --ab-prefetch
+```
+
+CPU-only probes that do not allocate a B300:
+
+```bash
+uvx modal run -m backend.modal_app --action profile-weight-io
+uvx modal run -m backend.modal_app --action profile-direct-runtime
+```
+
+Third-round B300 A/B (2026-08-18), readiness only:
+
+- Snapshot restore + 16-thread page-cache prefetch: **174.94 seconds**
+  restore→healthy (CLI/import 5.04 seconds, prefetch 144.02 GiB in 34.05 seconds
+  at 3.94 GiB/s). Client wall 197.19 seconds includes scheduling.
+- Same-container start after building the snapshot, prefetch off: 219.23 seconds.
+- Serving runtime is inherited across the outer fork. Inner SGLang GPU workers
+  must `spawn`; forcing them to `fork` crashes with CUDA re-initialization.
+
+This meets the 180-second restore→healthy target. Stay on fork + prefetch. Do
+not add a Direct Diffusers worker on this round. The failed deep GPU-runtime
+snapshot experiment is not deployed.
 
 ## Non-snapshot smoke command
 
