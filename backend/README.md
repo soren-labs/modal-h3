@@ -162,6 +162,29 @@ This meets the 180-second restore→healthy target. Stay on fork + prefetch. Do
 not add a Direct Diffusers worker on this round. The failed deep GPU-runtime
 snapshot experiment is not deployed.
 
+Fourth-round CPU probes and one B300 (2026-08-18):
+
+```bash
+uvx modal run -m backend.modal_app --action profile-startup-cpu
+uvx modal run -m backend.modal_app --action profile-next-cold-start
+H3_KEEP_WARM_SECONDS=20 uvx modal deploy -m backend.modal_app
+PYTHONPATH=. uv run --project backend python -m backend.benchmark_cold_start \
+  --mode base --restore-and-jit
+```
+
+- AdaLN skip: 24.29 GiB of transformer projections. Cache built in 55.6s
+  (388 MiB) onto the compile-cache Volume.
+- spawn re-import on CPU: 22.62s. forkserver reuses the import in ~0s without
+  initializing CUDA.
+- B300 restore→healthy: 169.97s with prefetch, **157.95s** with prefetch +
+  AdaLN cache. Transformer load 56.44s → 32.45s.
+- First `base_fast` generate 181.14s, second 58.29s (JIT tax ~123s, not in
+  the 180s metric). Both wrote valid 5s 1344×768 MP4 with AAC 32kHz stereo.
+- Worker JSON phases now cover CUDA, dist, and each FL2VA component. Inner
+  GPU worker inherited snapshot imports (~0s) because `launch_server`'s
+  `mp.Process` still forked before CUDA init.
+- AdaLN cache flag `h3_adaln_cache` is left on after the A/B.
+
 ## Non-snapshot smoke command
 
 This is the first command that requests a B300:

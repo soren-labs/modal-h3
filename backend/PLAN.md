@@ -66,6 +66,38 @@ B300 A/B（2026-08-18，只跑 `readiness`，测完已停容器）：
 - restore→healthy **174.94s ≤ 180s**。本轮停在 fork + prefetch，**不做 Direct Diffusers**。
 - 客户端 wall 仍约 197s，多出来的是 B300 调度/restore，不计入 180s 验收口径。
 
+第四轮（2026-08-18）：Worker JSON 阶段计时、spawn vs forkserver CPU 探针、
+AdaLN skip 会计，以及一次 B300：restore→healthy + 两次 `base_fast` generate，
+再做 AdaLN cache on 对照。测完已停容器。
+
+CPU：
+
+- spawn 重 import `launch_server`：**22.62s**，`cuda_initialized=false`
+- forkserver 预加载后子进程 import：**~0s**，模块已在 `sys.modules`，
+  `cuda_initialized=false`（CUDA-safe）
+- Transformer AdaLN 可跳过 **24.29 GiB / 102 tensors**（约 39%），阈值 20 GiB，
+  因此构建了 t2va/21-step cache（55.6s，388 MiB）
+- RunAI：`SafetensorsStreamer()` 无 concurrency 参数；`key_filter` 会关掉
+  streamer；流式 tensor 默认 `clone().detach()`
+- compile-cache：CUDA 约 968 MiB / 84 文件，Inductor 空，首次请求会付 JIT
+
+B300（prefetch 保持开）：
+
+| 条件 | restore→healthy | Transformer | 首次 generate | 第二次 generate |
+| --- | ---: | ---: | ---: | ---: |
+| AdaLN cache off | 169.97s | 56.44s（RunAI） | 181.14s | **58.29s** |
+| AdaLN cache on | **157.95s** | **32.45s**（无 RunAI） | 157.00s（新容器再付 JIT） | — |
+
+- Worker JSON 已能拆出 CUDA ~0.9s、dist ~8–9s、TE ~19s、VAE ~1.4+9.8s。
+- 内层 worker 实际继承了 serving runtime（`spawn_import_done` ≈ 0s），
+  因为 `launch_server` 在 snapshot 里已经 import，`mp.Process` 仍是 fork；
+  只要父进程尚未 CUDA init，这就能工作。
+- 首次 `base_fast` 比第二次慢约 **123s**（181 vs 58）；差值是 JIT/图捕获，
+  不计入 180s 口径。产出 MP4 为 1344×768、24fps、AAC 32kHz 立体声。
+- AdaLN cache 把 Transformer 从 56s 降到 32s，restore 再快约 12s。开关在
+  compile-cache Volume 的 `h3_adaln_cache`；测完标志为 on。
+- 不把 warmup 加回 `/health`。不 snapshot 120GB 权重。
+
 第一版分为两个连续里程碑：
 
 - **Phase 0：推理验证。** 不做公开 FastAPI，只通过 `modal run` 调用 Worker 完成标准基准和 FL2VA 测试。

@@ -82,6 +82,21 @@ def _set_prefetch_flag(enabled: bool) -> dict:
     return setter.remote(enabled)
 
 
+def _set_adaln_cache_flag(enabled: bool) -> dict:
+    setter = modal.Function.from_name(APP_NAME, "set_adaln_cache_flag")
+    return setter.remote(enabled)
+
+
+def _profile_next_cold_start_cpu() -> dict:
+    probe = modal.Function.from_name(APP_NAME, "profile_next_cold_start_cpu")
+    return probe.remote()
+
+
+def _build_adaln_cache() -> dict:
+    builder = modal.Function.from_name(APP_NAME, "build_adaln_cache")
+    return builder.remote()
+
+
 def _call_readiness(mode: str) -> dict:
     worker_cls = modal.Cls.from_name(APP_NAME, "H3Worker")
     worker = worker_cls(mode=mode)
@@ -89,6 +104,103 @@ def _call_readiness(mode: str) -> dict:
     result = worker.readiness.remote()
     result["client_wall_seconds"] = time.monotonic() - started
     return result
+
+
+def _call_generate(mode: str, preset: str = "base_fast", seed: int = 1101) -> dict:
+    worker_cls = modal.Cls.from_name(APP_NAME, "H3Worker")
+    worker = worker_cls(mode=mode)
+    started = time.monotonic()
+    result = worker.generate.remote(
+        preset_name=preset,
+        task="t2va",
+        seed=seed,
+    )
+    result["client_wall_seconds"] = time.monotonic() - started
+    return result
+
+
+def _phase_seconds(result: dict, name: str):
+    return ((result.get("startup_phases") or {}).get("phases") or {}).get(name, {}).get(
+        "seconds"
+    )
+
+
+def _run_restore_and_jit(mode: str, scaledown_wait: float) -> dict:
+    print("=== CPU probe: AdaLN / RunAI / compile-cache ===", flush=True)
+    cpu_probe = _profile_next_cold_start_cpu()
+    print(json.dumps(cpu_probe, indent=2, sort_keys=True), flush=True)
+
+    should_ab_adaln = bool(cpu_probe.get("should_build_adaln_cache"))
+    if should_ab_adaln and not cpu_probe.get("adaln_cache_exists"):
+        print("=== build AdaLN cache on B300 ===", flush=True)
+        built = _build_adaln_cache()
+        print(json.dumps(built, indent=2, sort_keys=True), flush=True)
+        stop_h3_containers()
+        if scaledown_wait > 0:
+            time.sleep(scaledown_wait)
+
+    print(json.dumps(_set_prefetch_flag(True), indent=2), flush=True)
+    print(json.dumps(_set_adaln_cache_flag(False), indent=2), flush=True)
+    stop_h3_containers()
+    if scaledown_wait > 0:
+        time.sleep(scaledown_wait)
+
+    print("=== restore+JIT: prefetch on, AdaLN cache off ===", flush=True)
+    readiness = _call_readiness(mode)
+    print(json.dumps(readiness, indent=2, sort_keys=True), flush=True)
+    first = _call_generate(mode, preset="base_fast", seed=1101)
+    print(json.dumps(first, indent=2, sort_keys=True), flush=True)
+    second = _call_generate(mode, preset="base_fast", seed=1101)
+    print(json.dumps(second, indent=2, sort_keys=True), flush=True)
+    stop_h3_containers()
+    if scaledown_wait > 0:
+        time.sleep(scaledown_wait)
+
+    adaln_on = None
+    if should_ab_adaln:
+        print("=== restore A/B: AdaLN cache on ===", flush=True)
+        print(json.dumps(_set_adaln_cache_flag(True), indent=2), flush=True)
+        adaln_on = _call_readiness(mode)
+        print(json.dumps(adaln_on, indent=2, sort_keys=True), flush=True)
+        verify = _call_generate(mode, preset="base_fast", seed=1101)
+        print(json.dumps(verify, indent=2, sort_keys=True), flush=True)
+        stop_h3_containers()
+
+    summary = {
+        "cpu_probe": {
+            "skipped_gib": (cpu_probe.get("adaln") or {}).get("skipped_gib"),
+            "kept_gib": (cpu_probe.get("adaln") or {}).get("kept_gib"),
+            "should_build_adaln_cache": should_ab_adaln,
+            "runai_has_streamer": (cpu_probe.get("runai") or {}).get(
+                "has_runai_model_streamer"
+            ),
+            "key_filter_disables_runai": (cpu_probe.get("runai") or {}).get(
+                "key_filter_disables_runai"
+            ),
+            "compile_cache_files": (cpu_probe.get("compile_cache") or {}).get(
+                "total_files"
+            ),
+        },
+        "prefetch_on_adaln_off": {
+            "volume_load_seconds": readiness.get("volume_load_seconds"),
+            "client_wall_seconds": readiness.get("client_wall_seconds"),
+            "spawn_import_seconds": _phase_seconds(readiness, "spawn_import_done"),
+            "cli_import_seconds": _phase_seconds(readiness, "cli_import_done"),
+            "first_generate_seconds": first.get("request_seconds"),
+            "second_generate_seconds": second.get("request_seconds"),
+            "first_generate_client_wall": first.get("client_wall_seconds"),
+            "second_generate_client_wall": second.get("client_wall_seconds"),
+        },
+        "decision_threshold_seconds": 180,
+    }
+    if adaln_on is not None:
+        summary["prefetch_on_adaln_on"] = {
+            "volume_load_seconds": adaln_on.get("volume_load_seconds"),
+            "client_wall_seconds": adaln_on.get("client_wall_seconds"),
+            "spawn_import_seconds": _phase_seconds(adaln_on, "spawn_import_done"),
+            "cli_import_seconds": _phase_seconds(adaln_on, "cli_import_done"),
+        }
+    return summary
 
 
 def main() -> None:
@@ -106,12 +218,23 @@ def main() -> None:
         help="Two sequential cold starts: prefetch off, then prefetch on.",
     )
     parser.add_argument(
+        "--restore-and-jit",
+        action="store_true",
+        help="Instrumented restore→healthy plus two base_fast generates. "
+        "Builds/A-Bs AdaLN cache only if skip bytes meet the 20GiB threshold.",
+    )
+    parser.add_argument(
         "--scaledown-wait",
         type=float,
         default=8.0,
         help="Extra seconds to wait after stopping containers.",
     )
     args = parser.parse_args()
+
+    if args.restore_and_jit:
+        summary = _run_restore_and_jit(args.mode, args.scaledown_wait)
+        print(json.dumps(summary, indent=2, sort_keys=True))
+        return
 
     if args.ab_prefetch:
         calls = []

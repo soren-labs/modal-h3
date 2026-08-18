@@ -1,13 +1,19 @@
+import json
 import tempfile
 import unittest
 from pathlib import Path
 
 from backend.cold_start_opt import (
+    account_adaln_skip,
+    adaln_cache_enabled,
+    adaln_cache_filename,
+    inventory_compile_cache,
     parse_startup_log,
     prefetch_enabled,
     prefetch_model_shards,
     prefetch_paths,
     read_path_into_page_cache,
+    write_adaln_cache_flag,
     write_prefetch_flag,
 )
 from backend.modal_app import (
@@ -21,11 +27,29 @@ from backend.modal_app import (
     _manifest_payload,
     _server_command,
 )
+from backend.startup_instrumentation import emit_phase
 
 
 def write_dummy_file(path: Path, size: int) -> int:
     path.write_bytes(b"\xab" * size)
     return size
+
+
+def write_safetensors_stub(path: Path, tensors: dict[str, int]) -> None:
+    offset = 0
+    header: dict[str, object] = {}
+    for name, nbytes in tensors.items():
+        header[name] = {
+            "dtype": "BF16",
+            "shape": [nbytes // 2],
+            "data_offsets": [offset, offset + nbytes],
+        }
+        offset += nbytes
+    encoded = json.dumps(header).encode("utf-8")
+    with path.open("wb") as handle:
+        handle.write(len(encoded).to_bytes(8, "little"))
+        handle.write(encoded)
+        handle.write(b"\x00" * offset)
 
 
 class ConfigurationTests(unittest.TestCase):
@@ -110,16 +134,27 @@ class ColdStartOptTests(unittest.TestCase):
             write_prefetch_flag(flag, False)
             self.assertFalse(prefetch_enabled(flag))
 
-    def test_parse_startup_log_extracts_fork_and_component_phases(self) -> None:
+    def test_adaln_cache_flag_and_filename(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            flag = Path(tmp) / "h3_adaln_cache"
+            self.assertFalse(adaln_cache_enabled(flag))
+            write_adaln_cache_flag(flag, True)
+            self.assertTrue(adaln_cache_enabled(flag))
+        self.assertEqual(
+            adaln_cache_filename(21, "t2va"),
+            "minimax-h3-fl2va-adaln-t2va-21step.safetensors",
+        )
+
+    def test_parse_startup_log_keeps_json_phases_and_ignores_server_args(self) -> None:
         log = """
 {"phase": "fork_child_start", "seconds": 0.0, "serving_runtime_inherited": true, "cuda_initialized": false, "pid": 42}
 {"phase": "cli_import_done", "seconds": 2.2, "serving_runtime_inherited": true}
+{"phase": "spawn_import_done", "seconds": 48.1, "serving_runtime_inherited": false}
+{"phase": "load_text_encoder_done", "seconds": 70.0, "component": "text_encoder"}
+[08-18 06:41:00] server_args: {"model_path": "/models/MiniMax-H3", "component_attention_backends": {}, "cache_dir": "/tmp", "text_encoder": "FL2VA/text_encoder"}
 Loading pipeline modules...
 Starting scheduler process
-Initializing CUDA on cuda:0
 Memory-aware component load order: ['text_encoder', 'transformer']
-Using flashinfer backend for component: text_encoder
-Using flashinfer backend for component: transformer
 Uvicorn running on http://127.0.0.1:30010
 """
         parsed = parse_startup_log(log)
@@ -127,11 +162,85 @@ Uvicorn running on http://127.0.0.1:30010
         self.assertFalse(parsed["cuda_initialized_at_fork"])
         self.assertEqual(parsed["child_pid"], 42)
         self.assertEqual(parsed["phases"]["cli_import_done"]["seconds"], 2.2)
+        self.assertEqual(parsed["phases"]["spawn_import_done"]["seconds"], 48.1)
+        self.assertEqual(parsed["phases"]["load_text_encoder_done"]["seconds"], 70.0)
+        self.assertEqual(parsed["phases"]["load_text_encoder_done"]["source"], "json")
         self.assertIn("scheduler_bound", parsed["phases"])
-        self.assertIn("cuda_ready", parsed["phases"])
-        self.assertIn("load_text_encoder", parsed["phases"])
-        self.assertIn("load_transformer", parsed["phases"])
+        self.assertIn("load_order", parsed["phases"])
         self.assertIn("health_listen", parsed["phases"])
+        self.assertNotIn("load_text_encoder", parsed["phases"])
+
+    def test_account_adaln_skip_counts_projection_bytes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            transformer = Path(tmp) / "FL2VA" / "transformer"
+            transformer.mkdir(parents=True)
+            write_safetensors_stub(
+                transformer / "model-00001.safetensors",
+                {
+                    "blocks.0.attn.weight": 1000,
+                    "blocks.0.adaln_proj.linear.weight": 4000,
+                    "blocks.0.adaln_proj.linear.bias": 40,
+                },
+            )
+            write_safetensors_stub(
+                transformer / "model-00002.safetensors",
+                {
+                    "blocks.1.adaln_proj.linear.weight": 2000,
+                    "blocks.1.adaln_proj.linear.bias": 20,
+                },
+            )
+            (transformer / "model.safetensors.index.json").write_text(
+                json.dumps(
+                    {
+                        "weight_map": {
+                            "blocks.0.attn.weight": "model-00001.safetensors",
+                            "blocks.0.adaln_proj.linear.weight": "model-00001.safetensors",
+                        }
+                    }
+                )
+            )
+            result = account_adaln_skip(Path(tmp))
+            self.assertEqual(result["skipped_bytes"], 6060)
+            self.assertEqual(result["kept_bytes"], 1000)
+            self.assertEqual(result["fully_skipped_files"], 1)
+            self.assertFalse(result["meets_build_threshold"])
+
+    def test_inventory_compile_cache_counts_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            inductor = root / "inductor"
+            inductor.mkdir()
+            (inductor / "kernel.pyc").write_bytes(b"abc")
+            (root / "minimax-h3-fl2va-adaln-t2va-21step.safetensors").write_bytes(b"x")
+            result = inventory_compile_cache(root)
+            self.assertEqual(result["directories"]["inductor"]["files"], 1)
+            self.assertEqual(result["total_files"], 1)
+            self.assertEqual(
+                result["adaln_cache_files"],
+                ["minimax-h3-fl2va-adaln-t2va-21step.safetensors"],
+            )
+            self.assertFalse(result["likely_cold_jit"])
+
+    def test_instrumented_worker_target_is_picklable(self) -> None:
+        import pickle
+
+        from backend.startup_instrumentation import instrumented_run_scheduler_process
+
+        restored = pickle.loads(pickle.dumps(instrumented_run_scheduler_process))
+        self.assertEqual(restored.__name__, "instrumented_run_scheduler_process")
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "startup.log"
+            import backend.startup_instrumentation as inst
+
+            original = inst.SGLANG_STARTUP_LOG
+            inst.SGLANG_STARTUP_LOG = log
+            try:
+                emit_phase("spawn_child_start", seconds=0.0, pid=7)
+            finally:
+                inst.SGLANG_STARTUP_LOG = original
+            payload = json.loads(log.read_text().splitlines()[0])
+            self.assertEqual(payload["phase"], "spawn_child_start")
+            self.assertEqual(payload["pid"], 7)
 
 
 if __name__ == "__main__":

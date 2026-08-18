@@ -21,16 +21,25 @@ from typing import Any, Literal
 import modal
 
 from backend.cold_start_opt import (
+    ADALN_CACHE_FLAG_NAME,
     PREFETCH_FLAG_NAME,
     SGLANG_STARTUP_LOG,
     TeeStream,
+    account_adaln_skip,
+    adaln_cache_enabled,
+    adaln_cache_filename,
+    inventory_compile_cache,
     measure_raw_io,
+    measure_spawn_vs_forkserver,
     parse_startup_log,
     prefetch_enabled,
     prefetch_model_shards,
     prefetch_workers,
+    probe_runai_loader,
+    write_adaln_cache_flag,
     write_prefetch_flag,
 )
+from backend.startup_instrumentation import install_spawn_worker_wrapper
 from backend.constants import (
     APP_NAME,
     COMPILE_VOLUME_NAME,
@@ -44,6 +53,8 @@ MODEL_ROOT = MODEL_MOUNT / "MiniMax-H3"
 LORA_ROOT = MODEL_MOUNT / "loras" / "minimax-h3-turbo"
 COMPILE_CACHE_MOUNT = Path("/modal-volumes/h3-compile-cache")
 PREFETCH_FLAG_PATH = COMPILE_CACHE_MOUNT / PREFETCH_FLAG_NAME
+ADALN_CACHE_FLAG_PATH = COMPILE_CACHE_MOUNT / ADALN_CACHE_FLAG_NAME
+ADALN_CACHE_T2VA_FAST = COMPILE_CACHE_MOUNT / adaln_cache_filename(21, "t2va")
 
 MODEL_REPO = "MiniMaxAI/MiniMax-H3"
 MODEL_REVISION = "42ed227ee7df40d41602854ae760620d6eb651fe"
@@ -383,8 +394,8 @@ def _probe_fork_import(writer: Any) -> None:
 @app.function(
     image=runtime_image,
     volumes={str(MODEL_MOUNT): model_volume.with_mount_options(read_only=True)},
-    cpu=4.0,
-    memory=16 * 1024,
+    cpu=8.0,
+    memory=32 * 1024,
     timeout=30 * 60,
 )
 def profile_startup_cpu() -> str:
@@ -417,6 +428,8 @@ def profile_startup_cpu() -> str:
     reader.close()
     process.join(timeout=10)
 
+    spawn_forkserver = measure_spawn_vs_forkserver(timeout=300.0)
+
     result = {
         "sglang": str(getattr(sglang, "__version__", "unknown")),
         "torch": torch.__version__,
@@ -426,6 +439,7 @@ def profile_startup_cpu() -> str:
         "server_args_config_seconds": config_seconds,
         "fork_probe_seconds": time.perf_counter() - fork_started,
         "fork_result": fork_result,
+        "spawn_vs_forkserver": spawn_forkserver,
         "max_rss_mib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024,
         "server_args": {
             "model_path": server_args.model_path,
@@ -583,6 +597,32 @@ def profile_direct_runtime_cpu() -> dict[str, Any]:
 
 
 @app.function(
+    image=runtime_image,
+    volumes={
+        str(MODEL_MOUNT): model_volume.with_mount_options(read_only=True),
+        str(COMPILE_CACHE_MOUNT): compile_volume,
+    },
+    cpu=8.0,
+    memory=16 * 1024,
+    timeout=15 * 60,
+)
+def profile_next_cold_start_cpu() -> dict[str, Any]:
+    """AdaLN skip accounting, RunAI loader flags, and compile-cache inventory."""
+
+    adaln = account_adaln_skip(MODEL_ROOT)
+    runai = probe_runai_loader()
+    cache = inventory_compile_cache(COMPILE_CACHE_MOUNT)
+    return {
+        "adaln": adaln,
+        "runai": runai,
+        "compile_cache": cache,
+        "should_build_adaln_cache": bool(adaln.get("meets_build_threshold")),
+        "adaln_cache_path": str(ADALN_CACHE_T2VA_FAST),
+        "adaln_cache_exists": ADALN_CACHE_T2VA_FAST.is_file(),
+    }
+
+
+@app.function(
     image=download_image,
     volumes={str(COMPILE_CACHE_MOUNT): compile_volume},
     cpu=0.125,
@@ -599,6 +639,112 @@ def set_prefetch_flag(enabled: bool = False) -> dict[str, Any]:
         "enabled": enabled,
         "value": PREFETCH_FLAG_PATH.read_text(encoding="utf-8").strip(),
     }
+
+
+@app.function(
+    image=download_image,
+    volumes={str(COMPILE_CACHE_MOUNT): compile_volume},
+    cpu=0.125,
+    memory=512,
+    timeout=60,
+)
+def set_adaln_cache_flag(enabled: bool = False) -> dict[str, Any]:
+    """Toggle AdaLN cache for the next H3Worker cold start without splitting GPU pools."""
+
+    write_adaln_cache_flag(ADALN_CACHE_FLAG_PATH, enabled)
+    compile_volume.commit()
+    return {
+        "path": str(ADALN_CACHE_FLAG_PATH),
+        "enabled": enabled,
+        "value": ADALN_CACHE_FLAG_PATH.read_text(encoding="utf-8").strip(),
+        "cache_path": str(ADALN_CACHE_T2VA_FAST),
+        "cache_exists": ADALN_CACHE_T2VA_FAST.is_file(),
+    }
+
+
+@app.function(
+    image=runtime_image,
+    gpu=f"{GPU_TYPE}:{GPU_COUNT}",
+    volumes={
+        str(MODEL_MOUNT): model_volume.with_mount_options(read_only=True),
+        str(COMPILE_CACHE_MOUNT): compile_volume,
+    },
+    cpu=WORKER_CPU_CORES,
+    memory=WORKER_MEMORY_MIB,
+    timeout=60 * 60,
+)
+def build_adaln_cache(
+    num_inference_steps: int = 21,
+    mode: str = "t2va",
+) -> dict[str, Any]:
+    """Build a CUDA AdaLN cache onto the compile-cache Volume. Does not snapshot weights."""
+
+    output = COMPILE_CACHE_MOUNT / adaln_cache_filename(num_inference_steps, mode)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    started = time.perf_counter()
+    command = [
+        sys.executable,
+        "-m",
+        "sglang.multimodal_gen.tools.build_minimax_h3_adaln_cache",
+        "--transformer-path",
+        str(MODEL_ROOT / "FL2VA" / "transformer"),
+        "--output",
+        str(output),
+        "--model-variant",
+        "fl2va",
+        "--mode",
+        mode,
+        "--num-inference-steps",
+        str(num_inference_steps),
+        "--flow-shift",
+        "12.0",
+        "--audio-flow-shift",
+        "3.0",
+    ]
+    completed = subprocess.run(
+        command,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if completed.returncode != 0:
+        raise RuntimeError(
+            "AdaLN cache build failed:\n"
+            f"stdout:\n{completed.stdout[-4000:]}\n"
+            f"stderr:\n{completed.stderr[-4000:]}"
+        )
+    compile_volume.commit()
+    return {
+        "output": str(output),
+        "bytes": output.stat().st_size if output.is_file() else 0,
+        "seconds": time.perf_counter() - started,
+        "num_inference_steps": num_inference_steps,
+        "mode": mode,
+        "returncode": completed.returncode,
+        "stdout_tail": completed.stdout[-2000:],
+    }
+
+
+def _compile_cache_snapshot() -> dict[str, Any]:
+    return inventory_compile_cache(COMPILE_CACHE_MOUNT)
+
+
+def _restore_server_argument_values(base_values: list[str]) -> tuple[list[str], dict[str, Any]]:
+    """Append restore-time flags so snapshot-time argv stays weight-free."""
+
+    values = list(base_values)
+    cache_wanted = adaln_cache_enabled(ADALN_CACHE_FLAG_PATH)
+    cache_exists = ADALN_CACHE_T2VA_FAST.is_file()
+    enabled = cache_wanted and cache_exists
+    if enabled:
+        values.extend(["--minimax-h3-adaln-cache-path", str(ADALN_CACHE_T2VA_FAST)])
+    info = {
+        "adaln_cache_wanted": cache_wanted,
+        "adaln_cache_exists": cache_exists,
+        "adaln_cache_enabled": enabled,
+        "adaln_cache_path": str(ADALN_CACHE_T2VA_FAST),
+    }
+    return values, info
 
 
 def _http_json(
@@ -834,6 +980,7 @@ def _run_sglang_server_process(argument_values: list[str], log_path: str) -> Non
     sys.stdout = TeeStream(sys.__stdout__, log_file)
     sys.stderr = TeeStream(sys.__stderr__, log_file)
     multiprocessing.set_start_method("spawn", force=True)
+    install_spawn_worker_wrapper()
 
     print(
         json.dumps(
@@ -951,6 +1098,10 @@ class H3Worker:
             "prefetch_enabled": prefetch_enabled(PREFETCH_FLAG_PATH),
             "prefetch_workers": prefetch_workers(),
         }
+        argument_values, adaln_info = _restore_server_argument_values(
+            self.server_argument_values
+        )
+        self.fork_restore.update(adaln_info)
         command = _server_command(self.mode)
         print("Starting SGLang from Volume weights:", " ".join(command), flush=True)
         print(
@@ -983,7 +1134,7 @@ class H3Worker:
             SGLANG_STARTUP_LOG.unlink()
         self.proc = multiprocessing.get_context("fork").Process(
             target=_run_sglang_server_process,
-            args=(self.server_argument_values, str(SGLANG_STARTUP_LOG)),
+            args=(argument_values, str(SGLANG_STARTUP_LOG)),
             name="sglang-fl2va-server",
         )
         self.proc.start()
@@ -1102,6 +1253,7 @@ class H3Worker:
         run_id = f"{int(time.time())}-{uuid.uuid4().hex[:10]}"
         output_dir = MEDIA_MOUNT / "outputs" / run_id
         output_dir.mkdir(parents=True, exist_ok=False)
+        compile_before = _compile_cache_snapshot()
         request_started = time.monotonic()
 
         submitted = _http_json("POST", "/v1/videos", payload, timeout=60)
@@ -1135,6 +1287,9 @@ class H3Worker:
             "container_started_at": self.container_started_at,
             "snapshot_build_seconds": self.snapshot_build_seconds,
             "volume_load_seconds": self.volume_load_seconds,
+            "fork_restore": getattr(self, "fork_restore", {}),
+            "compile_cache_before": compile_before,
+            "compile_cache_after": _compile_cache_snapshot(),
             "output": {
                 "path": str(output_path.relative_to(MEDIA_MOUNT)),
                 "bytes": output_path.stat().st_size,
@@ -1147,6 +1302,7 @@ class H3Worker:
             json.dumps(record, indent=2, sort_keys=True)
         )
         media_volume.commit()
+        compile_volume.commit()
         return record
 
     @modal.exit()
@@ -1223,9 +1379,16 @@ def main(
         print(json.dumps(profile_weight_io_cpu.remote(), indent=2, sort_keys=True))
     elif action == "profile-direct-runtime":
         print(json.dumps(profile_direct_runtime_cpu.remote(), indent=2, sort_keys=True))
+    elif action == "profile-next-cold-start":
+        print(json.dumps(profile_next_cold_start_cpu.remote(), indent=2, sort_keys=True))
     elif action == "set-prefetch-flag":
         enabled = os.environ.get("H3_PREFETCH_WEIGHTS", "0") in {"1", "true", "TRUE"}
         print(json.dumps(set_prefetch_flag.remote(enabled), indent=2, sort_keys=True))
+    elif action == "set-adaln-cache-flag":
+        enabled = os.environ.get("H3_ADALN_CACHE", "0") in {"1", "true", "TRUE"}
+        print(json.dumps(set_adaln_cache_flag.remote(enabled), indent=2, sort_keys=True))
+    elif action == "build-adaln-cache":
+        print(json.dumps(build_adaln_cache.remote(), indent=2, sort_keys=True))
     elif action == "probe-snapshot":
         print(
             json.dumps(
@@ -1271,5 +1434,6 @@ def main(
         raise ValueError(
             "action must be status, prepare, verify-models, verify-runtime, "
             "profile-startup-cpu, profile-weight-io, profile-direct-runtime, "
-            "set-prefetch-flag, probe-snapshot, readiness, or generate"
+            "profile-next-cold-start, set-prefetch-flag, set-adaln-cache-flag, "
+            "build-adaln-cache, probe-snapshot, readiness, or generate"
         )
