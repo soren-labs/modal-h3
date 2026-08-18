@@ -125,18 +125,22 @@ class ColdStartOptTests(unittest.TestCase):
             self.assertEqual(result["bytes_read"], 4096)
             self.assertEqual(result["components"]["transformer"]["files"], 1)
 
-    def test_prefetch_flag_defaults_off(self) -> None:
+    def test_prefetch_flag_defaults_on(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             flag = Path(tmp) / "h3_prefetch_weights"
+            self.assertTrue(prefetch_enabled(flag))
+            self.assertTrue(prefetch_enabled(None))
+            write_prefetch_flag(flag, False)
             self.assertFalse(prefetch_enabled(flag))
             write_prefetch_flag(flag, True)
             self.assertTrue(prefetch_enabled(flag))
-            write_prefetch_flag(flag, False)
-            self.assertFalse(prefetch_enabled(flag))
 
     def test_adaln_cache_flag_and_filename(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             flag = Path(tmp) / "h3_adaln_cache"
+            self.assertTrue(adaln_cache_enabled(flag))
+            self.assertTrue(adaln_cache_enabled(None))
+            write_adaln_cache_flag(flag, False)
             self.assertFalse(adaln_cache_enabled(flag))
             write_adaln_cache_flag(flag, True)
             self.assertTrue(adaln_cache_enabled(flag))
@@ -169,6 +173,55 @@ Uvicorn running on http://127.0.0.1:30010
         self.assertIn("load_order", parsed["phases"])
         self.assertIn("health_listen", parsed["phases"])
         self.assertNotIn("load_text_encoder", parsed["phases"])
+        self.assertIn("startup_gaps", parsed)
+
+    def test_explain_startup_gaps_uses_wall_clock_ts(self) -> None:
+        from backend.cold_start_opt import explain_startup_gaps
+
+        parsed = {
+            "phases": {
+                "dispatch_launch": {"ts": 1000.0},
+                "inner_process_start": {"ts": 1004.5},
+                "spawn_child_start": {"ts": 1079.5},
+                "init_device_and_model_done": {"ts": 1157.7},
+                "http_server_start": {"ts": 1158.0},
+                "health_ready": {"ts": 1158.2},
+            }
+        }
+        gaps = explain_startup_gaps(parsed)
+        self.assertAlmostEqual(
+            gaps["gaps"]["inner_process_start_to_spawn_child"], 75.0
+        )
+        self.assertAlmostEqual(gaps["gaps"]["spawn_child_to_pipeline_done"], 78.2)
+        self.assertEqual(gaps["largest_gap"], "spawn_child_to_pipeline_done")
+
+    def test_server_thread_captures_errors(self) -> None:
+        from backend.startup_instrumentation import ServerThread
+
+        def _boom() -> None:
+            raise RuntimeError("server failed")
+
+        server = ServerThread(target=_boom, name="boom")
+        server.start()
+        server.join(timeout=2)
+        self.assertFalse(server.is_alive())
+        self.assertEqual(server.exitcode, 1)
+        self.assertIsInstance(server.error, RuntimeError)
+
+    def test_h3worker_enables_gpu_snapshot(self) -> None:
+        import inspect
+
+        from backend import modal_app as modal_app_mod
+
+        module_source = inspect.getsource(modal_app_mod)
+        class_index = module_source.index("class H3Worker")
+        decorator = module_source[max(0, class_index - 900) : class_index]
+        self.assertIn('experimental_options={"enable_gpu_snapshot": True}', decorator)
+        self.assertIn("ServerThread(", module_source)
+        self.assertIn("install_inprocess_monolithic_launch", module_source)
+        self.assertIn("_prepare_server_args_from_values", module_source)
+        self.assertNotIn("class SnapshotProbe", module_source)
+        self.assertNotIn("class GpuRuntimeSnapshotProbe", module_source)
 
     def test_account_adaln_skip_counts_projection_bytes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

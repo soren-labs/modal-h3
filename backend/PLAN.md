@@ -98,6 +98,19 @@ B300（prefetch 保持开）：
   compile-cache Volume 的 `h3_adaln_cache`；测完标志为 on。
 - 不把 warmup 加回 `/health`。不 snapshot 120GB 权重。
 
+第五轮（2026-08-18）：证实 CPU snapshot 的 torch 不能给 GPU 用；B300 上
+**GPU snapshot 只保存 CUDA 已初始化的 SGLang/torch、不含权重**可行。
+`H3Worker` 改为 restore 后原进程线程跑 SGLang。基线 restore→healthy
+**97.53s**（目标 90s）。账号额度用尽，下一刀见 `backend/NEXT_COLD_START.md`
+与 `backend/benchmarks/2026-08-18-gpu-snapshot-baseline.json`。容器已停。
+
+现状（整理后）：App `minimax-h3-fl2va` 只保留 `prepare_models` /
+`verify_models` / `verify_runtime` / `build_adaln_cache` / `H3Worker`。
+prefetch 与 AdaLN 在 Volume flag 缺失时默认 on。对外 API 是
+`modal.Cls.from_name("minimax-h3-fl2va", "H3Worker")` 的 `readiness` /
+`generate`。不要对本账号 `modal deploy`（会作废现有 GPU snapshot）。
+换新账号从零部署：`python -m backend.bootstrap_modal`。
+
 第一版分为两个连续里程碑：
 
 - **Phase 0：推理验证。** 不做公开 FastAPI，只通过 `modal run` 调用 Worker 完成标准基准和 FL2VA 测试。
@@ -117,8 +130,9 @@ B300（prefetch 保持开）：
 - 不在仓库中保存 Modal、API 或 Hugging Face 密钥。
 - `python -m backend.bootstrap_modal` 是新 Modal 账号的唯一 bootstrap
   入口：认证检查、Volume 创建、runtime 校验、固定 revision 下载、模型
-  校验、App 部署和源码归档必须按顺序完成。默认不申请 B300，只有显式
-  `--with-readiness` 才执行付费冷启动验证。
+  校验、App 部署、源码归档、AdaLN cache 构建必须按顺序完成。AdaLN 会申请
+  一张 B300；只需准备 Volume 时加 `--skip-adaln-cache`。只有显式
+  `--with-readiness` 才测量 restore→healthy。
 
 ## 3. Phase 0 架构
 
@@ -149,9 +163,9 @@ modal run / smoke cases
 
 - `H3Worker` 使用 `mode=base|turbo` 参数形成两个独立自动伸缩池，每个池均为 `max_containers=1`、`min_containers=0`。
 - Base 启动命令完全不传 LoRA 参数，避免每次冷启动转换 266 层；Turbo 继续使用 dynamic LoRA，离线 merge 留到 parity test 后处理。
-- `@modal.enter(snap=True)` 只保存 Python 依赖导入和运行时元数据；禁止读取 safetensors、调用 CUDA 或把模型搬入 CPU snapshot。
-- `@modal.enter(snap=False)` 恢复后才从只读模型 Volume 加载权重并启动 SGLang，健康检查通过后才接受请求。
-- 第一轮禁用 GPU snapshot；实验表明在加载权重前深度导入 SGLang 仍可能留下不可恢复的 native/CUDA 状态。后续若重新验证，只允许保存编译内核等小状态，不能包含 120GB 级权重。
+- `@modal.enter(snap=True)` 保存 Python 依赖导入、CUDA 小上下文和运行时元数据；禁止读取 safetensors 或把 120GB 权重打进 snapshot。GPU snapshot（`enable_gpu_snapshot`）下允许 `torch.cuda` 初始化。
+- `@modal.enter(snap=False)` 恢复后才从只读模型 Volume 加载权重并启动 SGLang，健康检查通过后才接受请求。内层 worker 必须在原进程线程里跑，不能 fork/spawn。
+- 完整权重 GPU snapshot 已排除。窄 GPU snapshot（CUDA 运行时、无权重）已在 B300 上验证，见 `backend/NEXT_COLD_START.md`。
 - 使用独立 `minimax-h3-compile-cache` Volume 持久化 SGLang、CUDA、Triton、TorchInductor 和 FlashInfer 缓存。
 - snapshot 基准必须调用已部署 App；`modal run` 的临时 App 不支持 Memory Snapshot，不能作为验收数据。
 

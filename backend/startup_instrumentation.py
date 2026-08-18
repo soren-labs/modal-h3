@@ -1,9 +1,8 @@
-"""Spawn-safe SGLang worker instrumentation.
+"""In-process SGLang worker instrumentation for GPU-snapshot restore.
 
-The outer Modal process forks the SGLang server so snapshot imports survive.
-Inner `sglang-diffusionWorker` processes are started with spawn, so monkeypatches
-in the forked parent do not apply there. This module is the spawn target: the
-child imports it by name, emits JSON phases, then runs the real scheduler.
+Restore keeps CUDA in this interpreter. The 1-GPU scheduler and HTTP server run
+in threads of the restored process: emit JSON phases, patch loaders, then run
+the real scheduler. Do not fork or spawn after a GPU snapshot.
 """
 
 from __future__ import annotations
@@ -11,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -19,10 +19,44 @@ SGLANG_STARTUP_LOG = Path(os.environ.get("H3_STARTUP_LOG", "/tmp/h3-sglang-start
 SERVING_RUNTIME_MODULE = "sglang.multimodal_gen.runtime.launch_server"
 
 
+def cuda_is_in_bad_fork() -> bool:
+    try:
+        import torch
+
+        checker = getattr(torch.cuda, "_is_in_bad_fork", None)
+        return bool(checker()) if callable(checker) else False
+    except Exception:
+        return False
+
+
+def cuda_is_initialized() -> bool | None:
+    try:
+        import torch
+
+        return bool(torch.cuda.is_initialized())
+    except Exception:
+        return None
+
+
+def process_identity() -> dict[str, Any]:
+    """Describe the interpreter that is about to run the inner worker."""
+
+    main_mod = sys.modules.get("__main__")
+    return {
+        "pid": os.getpid(),
+        "ppid": os.getppid(),
+        "module_count": len(sys.modules),
+        "modal_app_loaded": "backend.modal_app" in sys.modules,
+        "launch_server_loaded": SERVING_RUNTIME_MODULE in sys.modules,
+        "main_file": getattr(main_mod, "__file__", None),
+        "argv0": sys.argv[0] if sys.argv else None,
+    }
+
+
 def emit_phase(phase: str, **fields: Any) -> None:
     """Write one JSON phase line to stdout and the startup log file."""
 
-    payload = {"phase": phase, **fields}
+    payload = {"phase": phase, "ts": time.time(), **fields}
     line = json.dumps(payload, default=str)
     print(line, flush=True)
     try:
@@ -44,7 +78,7 @@ def _ensure_backend_importable() -> None:
 
 
 def _install_loader_patches(origin: float) -> None:
-    """Patch SGLang loader internals inside the spawn worker only."""
+    """Patch SGLang loader internals inside the in-process worker only."""
 
     from sglang.multimodal_gen.runtime.loader.component_loaders.component_loader import (
         PipelineComponentLoader,
@@ -184,17 +218,16 @@ def _install_loader_patches(origin: float) -> None:
 
 
 def instrumented_run_scheduler_process(*args: Any, **kwargs: Any) -> None:
-    """Spawn target: time re-import, patch loaders, then run SGLang's scheduler."""
+    """Thread target: time inherited imports, patch loaders, then run SGLang's scheduler."""
 
     os.environ.setdefault("PYTHONUNBUFFERED", "1")
     origin = time.perf_counter()
     emit_phase(
         "spawn_child_start",
         seconds=0.0,
-        pid=os.getpid(),
-        ppid=os.getppid(),
         serving_runtime_inherited=SERVING_RUNTIME_MODULE in sys.modules,
-        cuda_initialized=False,
+        cuda_initialized=cuda_is_initialized(),
+        **process_identity(),
     )
     from sglang.multimodal_gen.runtime.managers.gpu_worker import run_scheduler_process
 
@@ -216,18 +249,159 @@ def instrumented_run_scheduler_process(*args: Any, **kwargs: Any) -> None:
     run_scheduler_process(*args, **kwargs)
 
 
-def install_spawn_worker_wrapper() -> None:
-    """Point launch_server's worker target at the instrumented, picklable function.
+class ServerThread:
+    """Run SGLang's blocking dispatch in a daemon thread of the restored process."""
 
-    Spawn pickles the target by module+name. A locally nested Process subclass
-    is not picklable, so we only replace the function object that launch_server
-    already looks up at call time.
+    def __init__(
+        self,
+        *,
+        target: Any,
+        args: tuple[Any, ...] = (),
+        name: str = "sglang-fl2va-server",
+    ) -> None:
+        self.error: BaseException | None = None
+        self._target = target
+        self._args = args
+        self.name = name
+        self._thread = threading.Thread(target=self._run, name=name, daemon=True)
+
+    def _run(self) -> None:
+        try:
+            self._target(*self._args)
+        except BaseException as exc:  # noqa: BLE001
+            self.error = exc
+            emit_phase(
+                "server_thread_error",
+                error=f"{type(exc).__name__}: {exc}",
+            )
+            raise
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def join(self, timeout: float | None = None) -> None:
+        self._thread.join(timeout)
+
+    def is_alive(self) -> bool:
+        return self._thread.is_alive()
+
+    @property
+    def exitcode(self) -> int | None:
+        if self._thread.is_alive():
+            return None
+        return 1 if self.error else 0
+
+    @property
+    def pid(self) -> int:
+        return os.getpid()
+
+
+def install_inprocess_monolithic_launch(origin: float) -> None:
+    """Run the 1-GPU scheduler in a thread of this CUDA-capable process.
+
+    launch_server uses mp.Process then closes pipe ends in the parent. That is
+    correct across processes, but threads share the fd table, so those closes
+    would kill the ready handshake. Patch the monolithic launcher instead.
+    uvicorn also installs signal handlers; disable them so HTTP can run off
+    the Modal main thread.
     """
+
+    import multiprocessing as mp
+
+    import uvicorn
+    from sglang.multimodal_gen.runtime import launch_server
+    from sglang.multimodal_gen.runtime.entrypoints.http_server import create_app
+    from sglang.multimodal_gen.runtime.server_args import set_global_server_args
+    from sglang.multimodal_gen.runtime.utils.logging_utils import (
+        configure_logger,
+        logger,
+    )
+    from sglang.multimodal_gen.runtime.utils.trace_wrapper import init_diffusion_tracing
 
     _ensure_backend_importable()
     os.environ["H3_STARTUP_LOG"] = str(SGLANG_STARTUP_LOG)
     os.environ.setdefault("PYTHONUNBUFFERED", "1")
 
-    from sglang.multimodal_gen.runtime import launch_server
+    def inprocess_launch(server_args: Any, launch_http_server: bool = True) -> list[Any]:
+        configure_logger(server_args)
+        logger.info("Starting in-process GPU-snapshot worker...")
+        reader, writer = mp.Pipe(duplex=False)
+        error: list[BaseException] = []
 
-    launch_server.run_scheduler_process = instrumented_run_scheduler_process
+        def worker() -> None:
+            try:
+                instrumented_run_scheduler_process(
+                    0,
+                    0,
+                    server_args.master_port,
+                    server_args,
+                    writer,
+                    None,
+                    None,
+                    [],
+                    [],
+                )
+            except BaseException as exc:  # noqa: BLE001
+                error.append(exc)
+                emit_phase(
+                    "inprocess_worker_error",
+                    seconds=time.perf_counter() - origin,
+                    error=f"{type(exc).__name__}: {exc}",
+                )
+                try:
+                    writer.close()
+                except Exception:
+                    pass
+                raise
+
+        thread = threading.Thread(
+            target=worker,
+            name="sglang-diffusionWorker-0",
+            daemon=True,
+        )
+        emit_phase(
+            "inner_process_start",
+            seconds=time.perf_counter() - origin,
+            name=thread.name,
+            target_name="instrumented_run_scheduler_process",
+            start_method="thread",
+            cuda_initialized=cuda_is_initialized(),
+            cuda_bad_fork=cuda_is_in_bad_fork(),
+        )
+        thread.start()
+        try:
+            data = reader.recv()
+        except EOFError as exc:
+            detail = f"{type(error[0]).__name__}: {error[0]}" if error else "eof"
+            raise RuntimeError(
+                f"in-process scheduler died before ready ({detail})"
+            ) from exc
+        if data.get("status") != "ready":
+            raise RuntimeError(f"Initialization failed: {data}")
+        emit_phase(
+            "scheduler_ready",
+            seconds=time.perf_counter() - origin,
+            status=data.get("status"),
+        )
+        if not launch_http_server:
+            return [thread]
+
+        init_diffusion_tracing(server_args, "DiffHTTPServer")
+        set_global_server_args(server_args)
+        app = create_app(server_args)
+        config = uvicorn.Config(
+            app,
+            use_colors=True,
+            log_level=server_args.log_level,
+            host=server_args.host,
+            port=server_args.port,
+            reload=False,
+            ws_per_message_deflate=False,
+        )
+        server = uvicorn.Server(config)
+        server.install_signal_handlers = False
+        emit_phase("http_server_start", seconds=time.perf_counter() - origin)
+        server.run()
+        return [thread]
+
+    launch_server.launch_server = inprocess_launch  # type: ignore[method-assign]

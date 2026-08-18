@@ -1,0 +1,73 @@
+{
+  "date": "2026-08-18",
+  "app": "minimax-h3-fl2va",
+  "metric": "restore_to_healthy_seconds",
+  "target_seconds": 90,
+  "notes": "volume_load_seconds is restore→healthy. client_wall includes B300 queue and is not the acceptance metric. Weights stay on Volume; GPU snapshot is CUDA-initialized SGLang/torch only (~5.5 GiB RSS).",
+  "flags": {
+    "prefetch": true,
+    "adaln_cache": true,
+    "enable_gpu_snapshot": true,
+    "inner_worker": "inprocess_thread"
+  },
+  "history": [
+    {
+      "label": "cpu_snapshot_fork_spawn",
+      "restore_to_healthy_seconds": 147.41,
+      "spawn_import_seconds": 57.85,
+      "pipeline_load_seconds": 81.9
+    },
+    {
+      "label": "gpu_snapshot_inprocess_first_success",
+      "container": "ta-01M0A4ZWZRRRQNX2Q8TN7J1A7R",
+      "restore_to_healthy_seconds": 104.12,
+      "spawn_import_seconds": 0.018,
+      "cli_prepare_seconds": 11.61,
+      "client_wall_seconds": 278.86
+    }
+  ],
+  "baseline": {
+    "label": "gpu_snapshot_preload_imports",
+    "deployed": true,
+    "create": {
+      "container": "ta-01M0A5K6R3YC39RR4JW9625JTR",
+      "volume_load_seconds": 99.725,
+      "client_wall_seconds": 448.372,
+      "snapshot_build_seconds": 129.057
+    },
+    "restore": {
+      "container": "ta-01M0A5WEGYAAD56JR12MPNPG8R",
+      "healthy": true,
+      "volume_load_seconds": 97.53,
+      "health_ready_seconds": 97.513,
+      "client_wall_seconds": 270.775,
+      "meets_90s_target": false,
+      "gap_to_target_seconds": 7.53,
+      "spawn_import_seconds": 0.016,
+      "start_method": "thread",
+      "cuda_available": true,
+      "cuda_initialized": true,
+      "bad_fork": false,
+      "serving_runtime_preloaded": true,
+      "module_count": 8940,
+      "rss_mib": 4631.996,
+      "prefetch_seconds": 20.155,
+      "prefetch_gib_per_second": 6.655,
+      "phases_seconds": {
+        "cli_prepare_to_dispatch": 11.039,
+        "cuda_init": 0.322,
+        "dist_init": 17.455,
+        "text_encoder": 22.444,
+        "transformer": 31.126,
+        "audio_vae": 2.14,
+        "video_vae": 9.305,
+        "processor": 0.676,
+        "tokenizer": 0.59,
+        "http_to_health": 0.45
+      }
+    }
+  },
+  "coded_not_measured": {
+    "prepare_server_args_during_snap_true": "backend/modal_app.py snapshot_small_runtime now calls _prepare_server_args_from_values during snap=True so restore should not repay the 11s parser/config import. Not deployed after this baseline."
+  }
+}

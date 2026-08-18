@@ -1,4 +1,4 @@
-"""Probe the deployed H3 worker so Modal memory snapshots are actually used."""
+"""Measure deployed H3Worker restore→healthy using Modal memory snapshots."""
 
 from __future__ import annotations
 
@@ -77,24 +77,21 @@ def stop_h3_containers() -> list[str]:
     return stopped
 
 
-def _set_prefetch_flag(enabled: bool) -> dict:
-    setter = modal.Function.from_name(APP_NAME, "set_prefetch_flag")
-    return setter.remote(enabled)
+def wait_until_no_containers(timeout: float = 90.0) -> None:
+    """Block until Modal reports no running containers for this app."""
 
-
-def _set_adaln_cache_flag(enabled: bool) -> dict:
-    setter = modal.Function.from_name(APP_NAME, "set_adaln_cache_flag")
-    return setter.remote(enabled)
-
-
-def _profile_next_cold_start_cpu() -> dict:
-    probe = modal.Function.from_name(APP_NAME, "profile_next_cold_start_cpu")
-    return probe.remote()
-
-
-def _build_adaln_cache() -> dict:
-    builder = modal.Function.from_name(APP_NAME, "build_adaln_cache")
-    return builder.remote()
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        listed = _modal("container", "list", "--json")
+        rows = (
+            json.loads(listed.stdout)
+            if listed.returncode == 0 and listed.stdout.strip()
+            else []
+        )
+        if not rows:
+            return
+        time.sleep(2)
+    raise TimeoutError("containers did not drain")
 
 
 def _call_readiness(mode: str) -> dict:
@@ -106,100 +103,48 @@ def _call_readiness(mode: str) -> dict:
     return result
 
 
-def _call_generate(mode: str, preset: str = "base_fast", seed: int = 1101) -> dict:
-    worker_cls = modal.Cls.from_name(APP_NAME, "H3Worker")
-    worker = worker_cls(mode=mode)
-    started = time.monotonic()
-    result = worker.generate.remote(
-        preset_name=preset,
-        task="t2va",
-        seed=seed,
-    )
-    result["client_wall_seconds"] = time.monotonic() - started
-    return result
-
-
 def _phase_seconds(result: dict, name: str):
     return ((result.get("startup_phases") or {}).get("phases") or {}).get(name, {}).get(
         "seconds"
     )
 
 
-def _run_restore_and_jit(mode: str, scaledown_wait: float) -> dict:
-    print("=== CPU probe: AdaLN / RunAI / compile-cache ===", flush=True)
-    cpu_probe = _profile_next_cold_start_cpu()
-    print(json.dumps(cpu_probe, indent=2, sort_keys=True), flush=True)
-
-    should_ab_adaln = bool(cpu_probe.get("should_build_adaln_cache"))
-    if should_ab_adaln and not cpu_probe.get("adaln_cache_exists"):
-        print("=== build AdaLN cache on B300 ===", flush=True)
-        built = _build_adaln_cache()
-        print(json.dumps(built, indent=2, sort_keys=True), flush=True)
-        stop_h3_containers()
-        if scaledown_wait > 0:
-            time.sleep(scaledown_wait)
-
-    print(json.dumps(_set_prefetch_flag(True), indent=2), flush=True)
-    print(json.dumps(_set_adaln_cache_flag(False), indent=2), flush=True)
+def _run_measure_restore(mode: str) -> dict:
     stop_h3_containers()
-    if scaledown_wait > 0:
-        time.sleep(scaledown_wait)
+    wait_until_no_containers()
 
-    print("=== restore+JIT: prefetch on, AdaLN cache off ===", flush=True)
-    readiness = _call_readiness(mode)
-    print(json.dumps(readiness, indent=2, sort_keys=True), flush=True)
-    first = _call_generate(mode, preset="base_fast", seed=1101)
-    print(json.dumps(first, indent=2, sort_keys=True), flush=True)
-    second = _call_generate(mode, preset="base_fast", seed=1101)
-    print(json.dumps(second, indent=2, sort_keys=True), flush=True)
-    stop_h3_containers()
-    if scaledown_wait > 0:
-        time.sleep(scaledown_wait)
-
-    adaln_on = None
-    if should_ab_adaln:
-        print("=== restore A/B: AdaLN cache on ===", flush=True)
-        print(json.dumps(_set_adaln_cache_flag(True), indent=2), flush=True)
-        adaln_on = _call_readiness(mode)
-        print(json.dumps(adaln_on, indent=2, sort_keys=True), flush=True)
-        verify = _call_generate(mode, preset="base_fast", seed=1101)
-        print(json.dumps(verify, indent=2, sort_keys=True), flush=True)
+    results = []
+    for label in ("create", "restore"):
+        print(f"\n=== {label} ===", flush=True)
+        result = _call_readiness(mode)
+        result["ab_label"] = label
+        results.append(result)
+        print(json.dumps(result, indent=2, sort_keys=True), flush=True)
         stop_h3_containers()
+        wait_until_no_containers()
 
+    create, restore = results
     summary = {
-        "cpu_probe": {
-            "skipped_gib": (cpu_probe.get("adaln") or {}).get("skipped_gib"),
-            "kept_gib": (cpu_probe.get("adaln") or {}).get("kept_gib"),
-            "should_build_adaln_cache": should_ab_adaln,
-            "runai_has_streamer": (cpu_probe.get("runai") or {}).get(
-                "has_runai_model_streamer"
-            ),
-            "key_filter_disables_runai": (cpu_probe.get("runai") or {}).get(
-                "key_filter_disables_runai"
-            ),
-            "compile_cache_files": (cpu_probe.get("compile_cache") or {}).get(
-                "total_files"
-            ),
-        },
-        "prefetch_on_adaln_off": {
-            "volume_load_seconds": readiness.get("volume_load_seconds"),
-            "client_wall_seconds": readiness.get("client_wall_seconds"),
-            "spawn_import_seconds": _phase_seconds(readiness, "spawn_import_done"),
-            "cli_import_seconds": _phase_seconds(readiness, "cli_import_done"),
-            "first_generate_seconds": first.get("request_seconds"),
-            "second_generate_seconds": second.get("request_seconds"),
-            "first_generate_client_wall": first.get("client_wall_seconds"),
-            "second_generate_client_wall": second.get("client_wall_seconds"),
-        },
-        "decision_threshold_seconds": 180,
+        "create_volume_load_seconds": create.get("volume_load_seconds"),
+        "create_client_wall_seconds": create.get("client_wall_seconds"),
+        "restore_volume_load_seconds": restore.get("volume_load_seconds"),
+        "restore_client_wall_seconds": restore.get("client_wall_seconds"),
+        "restore_spawn_import_seconds": _phase_seconds(restore, "spawn_import_done"),
+        "restore_cli_import_seconds": _phase_seconds(restore, "cli_import_done"),
+        "restore_inner_start_method": (
+            ((restore.get("startup_phases") or {}).get("phases") or {})
+            .get("inner_process_start", {})
+            .get("start_method")
+        ),
+        "restore_cuda_available": ((restore.get("snapshot_runtime") or {}).get("cuda") or {}).get(
+            "cuda_available"
+        ),
+        "target_seconds": 90,
+        "restore_meets_target": bool(
+            restore.get("volume_load_seconds") is not None
+            and float(restore["volume_load_seconds"]) <= 90
+        ),
     }
-    if adaln_on is not None:
-        summary["prefetch_on_adaln_on"] = {
-            "volume_load_seconds": adaln_on.get("volume_load_seconds"),
-            "client_wall_seconds": adaln_on.get("client_wall_seconds"),
-            "spawn_import_seconds": _phase_seconds(adaln_on, "spawn_import_done"),
-            "cli_import_seconds": _phase_seconds(adaln_on, "cli_import_done"),
-        }
     return summary
 
 
@@ -207,84 +152,17 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--mode", choices=("base", "turbo"), default="base")
     parser.add_argument(
-        "--prefetch",
-        choices=("0", "1"),
-        default=None,
-        help="Set the Volume prefetch flag before this readiness call.",
-    )
-    parser.add_argument(
-        "--ab-prefetch",
+        "--measure-restore",
         action="store_true",
-        help="Two sequential cold starts: prefetch off, then prefetch on.",
-    )
-    parser.add_argument(
-        "--restore-and-jit",
-        action="store_true",
-        help="Instrumented restore→healthy plus two base_fast generates. "
-        "Builds/A-Bs AdaLN cache only if skip bytes meet the 20GiB threshold.",
-    )
-    parser.add_argument(
-        "--scaledown-wait",
-        type=float,
-        default=8.0,
-        help="Extra seconds to wait after stopping containers.",
+        help="Create a GPU snapshot, drain, then measure a true restore→healthy.",
     )
     args = parser.parse_args()
 
-    if args.restore_and_jit:
-        summary = _run_restore_and_jit(args.mode, args.scaledown_wait)
+    if args.measure_restore:
+        summary = _run_measure_restore(args.mode)
         print(json.dumps(summary, indent=2, sort_keys=True))
         return
 
-    if args.ab_prefetch:
-        calls = []
-        for enabled, label in ((False, "prefetch_off"), (True, "prefetch_on")):
-            print(f"\n=== {label} ===", flush=True)
-            print(json.dumps(_set_prefetch_flag(enabled), indent=2), flush=True)
-            result = _call_readiness(args.mode)
-            result["ab_label"] = label
-            result["prefetch_requested"] = enabled
-            calls.append(result)
-            print(json.dumps(result, indent=2, sort_keys=True), flush=True)
-            stop_h3_containers()
-            if args.scaledown_wait > 0:
-                time.sleep(args.scaledown_wait)
-        off, on = calls
-        print(
-            json.dumps(
-                {
-                    "prefetch_off_volume_load_seconds": off.get("volume_load_seconds"),
-                    "prefetch_on_volume_load_seconds": on.get("volume_load_seconds"),
-                    "prefetch_off_client_wall_seconds": off.get("client_wall_seconds"),
-                    "prefetch_on_client_wall_seconds": on.get("client_wall_seconds"),
-                    "prefetch_off_cli_import_seconds": (
-                        (off.get("startup_phases") or {}).get("phases") or {}
-                    ).get("cli_import_done", {}).get("seconds"),
-                    "prefetch_on_cli_import_seconds": (
-                        (on.get("startup_phases") or {}).get("phases") or {}
-                    ).get("cli_import_done", {}).get("seconds"),
-                    "fork_inherited_off": (off.get("fork_restore") or {}).get(
-                        "serving_runtime_preloaded"
-                    ),
-                    "fork_inherited_on": (on.get("fork_restore") or {}).get(
-                        "serving_runtime_preloaded"
-                    ),
-                    "decision_threshold_seconds": 180,
-                },
-                indent=2,
-                sort_keys=True,
-            )
-        )
-        return
-
-    if args.prefetch is not None:
-        print(
-            json.dumps(
-                _set_prefetch_flag(args.prefetch == "1"),
-                indent=2,
-            ),
-            flush=True,
-        )
     result = _call_readiness(args.mode)
     print(json.dumps(result, indent=2, sort_keys=True))
 

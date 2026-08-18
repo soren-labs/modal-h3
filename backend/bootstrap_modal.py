@@ -113,9 +113,14 @@ def main() -> None:
         help="Do not archive Git-controlled backend files in the model Volume.",
     )
     parser.add_argument(
+        "--skip-adaln-cache",
+        action="store_true",
+        help="Skip the B300 AdaLN cache build after deploy.",
+    )
+    parser.add_argument(
         "--with-readiness",
         action="store_true",
-        help="After deployment, allocate a B300 and run the cold-start probe.",
+        help="After deployment, allocate a B300 and measure restore→healthy.",
     )
     parser.add_argument(
         "--mode", choices=("base", "turbo"), default="base"
@@ -153,6 +158,9 @@ def main() -> None:
     if not args.skip_source_archive:
         source_destination = _archive_backend_source()
 
+    if not args.skip_adaln_cache:
+        _modal("run", "-m", "backend.modal_app", "--action", "build-adaln-cache")
+
     if args.with_readiness:
         _run(
             [
@@ -161,6 +169,7 @@ def main() -> None:
                 "backend.benchmark_cold_start",
                 "--mode",
                 args.mode,
+                "--measure-restore",
             ]
         )
 
@@ -172,9 +181,15 @@ def main() -> None:
             f"Source archive: {MODEL_VOLUME_NAME}/{source_destination}",
             flush=True,
         )
-    if not args.with_readiness:
+    if args.skip_adaln_cache and not args.with_readiness:
         print(
-            "No GPU was allocated. Add --with-readiness when B300 billing is intended.",
+            "No GPU was allocated. Drop --skip-adaln-cache to build the AdaLN "
+            "cache, or add --with-readiness to measure restore→healthy.",
+            flush=True,
+        )
+    elif not args.with_readiness:
+        print(
+            "AdaLN cache was built. Add --with-readiness to measure restore→healthy.",
             flush=True,
         )
 

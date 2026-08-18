@@ -1,7 +1,8 @@
-"""Cold-start helpers: page-cache prefetch, raw Volume IO, and startup log phases.
+"""Cold-start helpers: page-cache prefetch, AdaLN skip accounting, and startup logs.
 
 These helpers never call CUDA or torch.load. Prefetch only opens safetensors and
 reads them into the OS page cache so a later SGLang loader can hit local memory.
+Prefetch and AdaLN default on when their Volume flag files are missing.
 """
 
 from __future__ import annotations
@@ -9,7 +10,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import sys
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
@@ -25,8 +25,6 @@ READ_CHUNK_BYTES = 8 * 1024 * 1024
 SGLANG_STARTUP_LOG = Path("/tmp/h3-sglang-startup.log")
 ADALN_SKIP_BYTES_THRESHOLD = 20 * 1024**3
 ADALN_KEY_SUBSTRING = ".adaln_proj.linear."
-SERVING_RUNTIME_MODULE = "sglang.multimodal_gen.runtime.launch_server"
-
 FL2VA_COMPONENTS = ("text_encoder", "transformer", "video_vae", "audio_vae")
 
 # JSON worker/fork phases are authoritative. Regex only covers non-JSON log
@@ -64,11 +62,11 @@ def prefetch_enabled(flag_path: Path | None = None) -> bool:
     if env_value is not None:
         return env_value
     if flag_path is None:
-        return False
+        return True
     try:
         return flag_path.read_text(encoding="utf-8").strip() == "1"
     except FileNotFoundError:
-        return False
+        return True
 
 
 def write_prefetch_flag(flag_path: Path, enabled: bool) -> None:
@@ -81,11 +79,11 @@ def adaln_cache_enabled(flag_path: Path | None = None) -> bool:
     if env_value is not None:
         return env_value
     if flag_path is None:
-        return False
+        return True
     try:
         return flag_path.read_text(encoding="utf-8").strip() == "1"
     except FileNotFoundError:
-        return False
+        return True
 
 
 def write_adaln_cache_flag(flag_path: Path, enabled: bool) -> None:
@@ -208,35 +206,6 @@ def prefetch_model_shards(
     }
     result["model_root"] = str(model_root)
     return result
-
-
-def measure_raw_io(
-    model_root: Path,
-    worker_counts: tuple[int, ...] = (1, 8, 16),
-) -> dict[str, Any]:
-    """Benchmark concurrent safetensors reads. Later runs may be cache-warm."""
-
-    groups = fl2va_weight_files(model_root)
-    transformer = groups.get("transformer", [])
-    all_files = flatten_weight_files(groups)
-    measurements: list[dict[str, Any]] = []
-    for workers in worker_counts:
-        item = prefetch_paths(transformer, workers=workers)
-        item["label"] = "transformer"
-        measurements.append(item)
-    all_item = prefetch_paths(all_files, workers=max(worker_counts) if worker_counts else 16)
-    all_item["label"] = "all_fl2va_components"
-    measurements.append(all_item)
-    return {
-        "model_root": str(model_root),
-        "transformer_files": len(transformer),
-        "all_files": len(all_files),
-        "note": (
-            "worker_counts run in order against the same files; 8/16-thread "
-            "results may be warmer than the first 1-thread pass"
-        ),
-        "measurements": measurements,
-    }
 
 
 def _safetensors_header_nbytes(path: Path) -> dict[str, int]:
@@ -366,152 +335,6 @@ def inventory_compile_cache(root: Path) -> dict[str, Any]:
     }
 
 
-def probe_runai_loader() -> dict[str, Any]:
-    """Inspect the multimodal RunAI streamer without loading 61GiB."""
-
-    result: dict[str, Any] = {}
-    try:
-        from sglang.multimodal_gen.runtime.loader import weight_utils
-
-        result["importable"] = True
-        result["has_runai_model_streamer"] = bool(
-            getattr(weight_utils, "HAS_RUNAI_MODEL_STREAMER", False)
-        )
-        env_flag = getattr(
-            getattr(weight_utils, "envs", None),
-            "SGLANG_USE_RUNAI_MODEL_STREAMER",
-            None,
-        )
-        result["sglang_use_runai_model_streamer"] = env_flag
-        result["env_SGLANG_USE_RUNAI_MODEL_STREAMER"] = os.environ.get(
-            "SGLANG_USE_RUNAI_MODEL_STREAMER"
-        )
-        source = inspect_optional_source(weight_utils.safetensors_weights_iterator)
-        result["key_filter_disables_runai"] = (
-            "key_filter is not None" in source
-            and "use_runai_model_streamer = False" in source
-        )
-        result["clones_streamed_tensors"] = "clone().detach()" in source
-        result["default_clone_streamed_tensors"] = (
-            "clone_streamed_tensors: bool = True" in source
-        )
-        try:
-            from runai_model_streamer import SafetensorsStreamer
-
-            params = list(
-                __import__("inspect").signature(SafetensorsStreamer.__init__).parameters
-            )
-            result["streamer_init_params"] = params
-            result["streamer_has_concurrency_param"] = "concurrency" in params
-        except Exception as exc:  # noqa: BLE001
-            result["streamer_error"] = f"{type(exc).__name__}: {exc}"
-        result["llm_load_format_does_not_apply"] = True
-    except Exception as exc:  # noqa: BLE001
-        result = {"importable": False, "error": f"{type(exc).__name__}: {exc}"}
-    return result
-
-
-def inspect_optional_source(obj: Any) -> str:
-    try:
-        import inspect
-
-        return inspect.getsource(obj)
-    except Exception:
-        return ""
-
-
-def _probe_reimport_child(writer: Any, label: str) -> None:
-    already = SERVING_RUNTIME_MODULE in sys.modules
-    started = time.perf_counter()
-    import importlib
-
-    importlib.import_module(SERVING_RUNTIME_MODULE)
-    import_seconds = time.perf_counter() - started
-    try:
-        import torch
-
-        cuda_initialized = bool(torch.cuda.is_initialized())
-        cuda_available = bool(torch.cuda.is_available())
-    except Exception:
-        cuda_initialized = None
-        cuda_available = None
-    writer.send(
-        {
-            "label": label,
-            "pid": os.getpid(),
-            "already_in_sys_modules": already,
-            "import_seconds": import_seconds,
-            "cuda_initialized": cuda_initialized,
-            "cuda_available": cuda_available,
-        }
-    )
-    writer.close()
-
-
-def measure_spawn_vs_forkserver(timeout: float = 300.0) -> dict[str, Any]:
-    """Time spawn re-import vs forkserver preload. Must not initialize CUDA."""
-
-    import multiprocessing
-
-    parent_preloaded = SERVING_RUNTIME_MODULE in sys.modules
-    results: dict[str, Any] = {"parent_preloaded": parent_preloaded}
-
-    spawn_ctx = multiprocessing.get_context("spawn")
-    reader, writer = spawn_ctx.Pipe(duplex=False)
-    started = time.perf_counter()
-    process = spawn_ctx.Process(
-        target=_probe_reimport_child, args=(writer, "spawn"), daemon=True
-    )
-    process.start()
-    writer.close()
-    if not reader.poll(timeout):
-        process.terminate()
-        process.join(timeout=5)
-        results["spawn"] = {"error": f"timed out after {timeout:.0f}s"}
-    else:
-        results["spawn"] = reader.recv()
-        results["spawn"]["wall_seconds"] = time.perf_counter() - started
-        process.join(timeout=10)
-        results["spawn"]["exitcode"] = process.exitcode
-    reader.close()
-
-    try:
-        multiprocessing.set_forkserver_preload(
-            ["sglang", SERVING_RUNTIME_MODULE]
-        )
-    except Exception as exc:  # noqa: BLE001
-        results["forkserver_preload_error"] = f"{type(exc).__name__}: {exc}"
-    fork_ctx = multiprocessing.get_context("forkserver")
-    reader, writer = fork_ctx.Pipe(duplex=False)
-    started = time.perf_counter()
-    process = fork_ctx.Process(
-        target=_probe_reimport_child, args=(writer, "forkserver"), daemon=True
-    )
-    process.start()
-    writer.close()
-    if not reader.poll(timeout):
-        process.terminate()
-        process.join(timeout=5)
-        results["forkserver"] = {"error": f"timed out after {timeout:.0f}s"}
-    else:
-        results["forkserver"] = reader.recv()
-        results["forkserver"]["wall_seconds"] = time.perf_counter() - started
-        process.join(timeout=10)
-        results["forkserver"]["exitcode"] = process.exitcode
-    reader.close()
-
-    spawn_import = (results.get("spawn") or {}).get("import_seconds")
-    fork_import = (results.get("forkserver") or {}).get("import_seconds")
-    fork_cuda = (results.get("forkserver") or {}).get("cuda_initialized")
-    results["forkserver_cuda_safe"] = fork_cuda is False
-    results["forkserver_reuses_import"] = bool(
-        isinstance(spawn_import, (int, float))
-        and isinstance(fork_import, (int, float))
-        and fork_import < max(1.0, 0.25 * spawn_import)
-    )
-    return results
-
-
 def _json_payload(line: str) -> dict[str, Any] | None:
     text = line.strip()
     if not text.startswith("{"):
@@ -537,9 +360,11 @@ def parse_startup_log(text: str) -> dict[str, Any]:
             phase_name = payload.get("phase")
             if isinstance(phase_name, str) and phase_name not in phases:
                 seconds = payload.get("seconds")
+                ts = payload.get("ts")
                 phases[phase_name] = {
                     "line": index + 1,
                     "seconds": float(seconds) if isinstance(seconds, (int, float)) else None,
+                    "ts": float(ts) if isinstance(ts, (int, float)) else None,
                     "source": "json",
                     "detail": {
                         key: payload[key]
@@ -579,17 +404,83 @@ def parse_startup_log(text: str) -> dict[str, Any]:
                 phases[name] = {
                     "line": index + 1,
                     "seconds": None,
+                    "ts": None,
                     "source": "regex",
                     "detail": stripped[:300],
                 }
                 break
 
-    return {
+    parsed = {
         "phases": phases,
         "serving_runtime_inherited": inherited,
         "cuda_initialized_at_fork": cuda_initialized,
         "child_pid": child_pid,
         "line_count": text.count("\n") + (1 if text and not text.endswith("\n") else 0),
+    }
+    parsed["startup_gaps"] = explain_startup_gaps(parsed)
+    return parsed
+
+
+def _phase_wall_ts(phases: dict[str, Any], name: str) -> float | None:
+    info = phases.get(name) or {}
+    ts = info.get("ts")
+    if isinstance(ts, (int, float)):
+        return float(ts)
+    detail = info.get("detail") or {}
+    nested = detail.get("ts")
+    if isinstance(nested, (int, float)):
+        return float(nested)
+    return None
+
+
+def explain_startup_gaps(parsed: dict[str, Any]) -> dict[str, Any]:
+    """Align phases on wall-clock `ts` so mixed relative clocks cannot hide gaps."""
+
+    phases = parsed.get("phases") or {}
+
+    def gap(start: str, end: str) -> float | None:
+        first = _phase_wall_ts(phases, start)
+        last = _phase_wall_ts(phases, end)
+        if first is None or last is None:
+            return None
+        return last - first
+
+    gaps = {
+        "parent_wait_to_fork_child": gap("parent_wait_start", "fork_child_start"),
+        "fork_child_to_dispatch": gap("fork_child_start", "dispatch_launch"),
+        "dispatch_to_inner_process_start": gap("dispatch_launch", "inner_process_start"),
+        "inner_process_start_to_spawn_child": gap(
+            "inner_process_start", "spawn_child_start"
+        ),
+        "spawn_child_to_pipeline_done": gap(
+            "spawn_child_start", "init_device_and_model_done"
+        ),
+        "pipeline_done_to_http_start": gap(
+            "init_device_and_model_done", "http_server_start"
+        ),
+        "http_start_to_health": gap("http_server_start", "health_ready"),
+        "dispatch_to_health": gap("dispatch_launch", "health_ready"),
+        "parent_wait_to_health": gap("parent_wait_start", "health_ready"),
+    }
+    adjacent = {
+        "parent_wait_to_fork_child": gaps["parent_wait_to_fork_child"],
+        "fork_child_to_dispatch": gaps["fork_child_to_dispatch"],
+        "dispatch_to_inner_process_start": gaps["dispatch_to_inner_process_start"],
+        "inner_process_start_to_spawn_child": gaps["inner_process_start_to_spawn_child"],
+        "spawn_child_to_pipeline_done": gaps["spawn_child_to_pipeline_done"],
+        "pipeline_done_to_http_start": gaps["pipeline_done_to_http_start"],
+        "http_start_to_health": gaps["http_start_to_health"],
+    }
+    measured = {
+        name: seconds
+        for name, seconds in adjacent.items()
+        if isinstance(seconds, (int, float))
+    }
+    largest = max(measured, key=measured.get) if measured else None
+    return {
+        "gaps": gaps,
+        "largest_gap": largest,
+        "largest_gap_seconds": measured.get(largest) if largest else None,
     }
 
 
