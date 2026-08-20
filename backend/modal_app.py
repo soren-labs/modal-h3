@@ -4,6 +4,7 @@ import json
 import os
 import resource
 import shutil
+import socket
 import subprocess
 import sys
 import threading
@@ -81,6 +82,11 @@ WORKER_TIMEOUT_SECONDS = 60 * 60
 
 # Phase 0 callers should set this explicitly while measuring cold/warm starts.
 KEEP_WARM_SECONDS = int(os.environ.get("H3_KEEP_WARM_SECONDS", "600"))
+ENABLE_GPU_SNAPSHOT = os.environ.get("H3_ENABLE_GPU_SNAPSHOT", "1").lower() in {
+    "1",
+    "true",
+    "yes",
+}
 
 model_volume = modal.Volume.from_name(MODEL_VOLUME_NAME, create_if_missing=True)
 media_volume = modal.Volume.from_name(MEDIA_VOLUME_NAME, create_if_missing=True)
@@ -647,6 +653,46 @@ def _prepare_server_args_from_values(argument_values: list[str]) -> Any:
     return ServerArgs.from_cli_args(raw_args, unknown_args)
 
 
+def _configure_snapshot_distributed_env() -> None:
+    """Reset torch.distributed rendezvous after GPU-snapshot restore.
+
+    Snapshot restore can keep MASTER_ADDR/PORT and NCCL communicator IDs from
+    the snapshot-build host. Reusing them makes NCCL init_process_group hang
+    in-process (0% GPU). Bind a fresh localhost TCP store and disable NCCL
+    features that CRIU cannot restore. Keep the NCCL backend: a gloo process
+    group crashes later when SGLang applies ProcessGroupNCCL.Options.
+    """
+
+    for key in (
+        "MASTER_ADDR",
+        "MASTER_PORT",
+        "RANK",
+        "WORLD_SIZE",
+        "LOCAL_RANK",
+        "GROUP_RANK",
+        "ROLE_RANK",
+        "ROLE_WORLD_SIZE",
+        "TORCHELASTIC_RUN_ID",
+        "TORCHELASTIC_RESTART_COUNT",
+        "NCCL_COMM_ID",
+        "NCCL_COMM_ID_LIST",
+    ):
+        os.environ.pop(key, None)
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.close()
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    os.environ["WORLD_SIZE"] = "1"
+    os.environ["RANK"] = "0"
+    os.environ["LOCAL_RANK"] = "0"
+    os.environ.setdefault("NCCL_CUMEM_ENABLE", "0")
+    os.environ.setdefault("NCCL_SHM_DISABLE", "1")
+    os.environ.setdefault("NCCL_P2P_DISABLE", "1")
+    os.environ.setdefault("NCCL_IB_DISABLE", "1")
+
+
 def _configure_compile_cache_env() -> None:
     """Redirect JIT caches only after Modal has mounted the cache Volume."""
 
@@ -717,6 +763,40 @@ def _preload_gpu_snapshot_runtime() -> dict[str, float]:
         value for value in timings.values() if isinstance(value, float) and value > 0
     )
     return timings
+
+
+def _emit_job(
+    job_id: str | None,
+    phase: str,
+    *,
+    detail: dict[str, Any] | None = None,
+    extra: dict[str, Any] | None = None,
+    persist_volume: bool = False,
+) -> None:
+    if not job_id:
+        return
+    try:
+        from backend.jobs.lifecycle import JobPhase
+        from backend.jobs.store import production_store
+
+        production_store().append(
+            job_id,
+            JobPhase(phase),
+            detail=detail,
+            extra=extra,
+            persist_volume=persist_volume,
+        )
+    except Exception as exc:  # noqa: BLE001
+        print(
+            json.dumps(
+                {
+                    "phase": "job_emit_error",
+                    "job_id": job_id,
+                    "error": f"{type(exc).__name__}: {exc}",
+                }
+            ),
+            flush=True,
+        )
 
 
 def _run_sglang_server_process(argument_values: list[str], log_path: str) -> None:
@@ -793,7 +873,7 @@ def _run_sglang_server_process(argument_values: list[str], log_path: str) -> Non
     startup_timeout=WORKER_STARTUP_TIMEOUT_SECONDS,
     timeout=WORKER_TIMEOUT_SECONDS,
     enable_memory_snapshot=True,
-    experimental_options={"enable_gpu_snapshot": True},
+    experimental_options={"enable_gpu_snapshot": ENABLE_GPU_SNAPSHOT},
 )
 class H3Worker:
     mode: str = modal.parameter(default="base")
@@ -807,6 +887,7 @@ class H3Worker:
         self.snapshot_build_started_at = time.time()
         build_started = time.monotonic()
         _configure_compile_cache_env()
+        _configure_snapshot_distributed_env()
 
         # Import the serving runtime with a real GPU visible so restore can
         # reuse CUDA in-process. Do not read safetensors or construct the model.
@@ -822,7 +903,7 @@ class H3Worker:
         )
         _prepare_server_args_from_values(warmed_values)
         preload_timings["prepare_server_args"] = time.perf_counter() - prepare_started
-        cuda_snapshot = _cuda_runtime_state(allocate=True)
+        cuda_snapshot = _cuda_runtime_state(allocate=ENABLE_GPU_SNAPSHOT)
 
         distribution_versions: dict[str, str] = {}
         for name in ("torch", "transformers", "diffusers", "sglang"):
@@ -854,6 +935,7 @@ class H3Worker:
     def load_weights_from_volume(self) -> None:
         load_started = time.monotonic()
         self.container_started_at = time.time()
+        _configure_snapshot_distributed_env()
         # Bootstrap verifies the immutable, pinned Volume before deployment. Do
         # not spend cold-start metadata round trips rewalking it here.
         self.model_validation = {
@@ -962,6 +1044,7 @@ class H3Worker:
         seed: int = 1101,
         first_frame: str | None = None,
         last_frame: str | None = None,
+        job_id: str | None = None,
     ) -> dict[str, Any]:
         if preset_name not in PRESETS:
             raise ValueError(f"Unknown preset {preset_name!r}; choose {sorted(PRESETS)}")
@@ -980,6 +1063,15 @@ class H3Worker:
                 f"preset {preset_name!r} requires mode={preset.mode!r}; "
                 f"this worker is mode={self.mode!r}"
             )
+
+        media_volume.reload()
+        _emit_job(
+            job_id,
+            "worker_restore",
+            extra={"volume_load_seconds": getattr(self, "volume_load_seconds", None)},
+            detail={"mode": self.mode},
+        )
+        _emit_job(job_id, "worker_ready")
 
         conditions: list[dict[str, Any]] = []
         if first_frame:
@@ -1031,23 +1123,33 @@ class H3Worker:
         output_dir.mkdir(parents=True, exist_ok=False)
         compile_before = _compile_cache_snapshot()
         request_started = time.monotonic()
+        try:
+            _emit_job(job_id, "generating", detail={"preset": preset_name, "task": task})
+            submitted = _http_json("POST", "/v1/videos", payload, timeout=60)
+            video_id = submitted["id"]
+            while True:
+                status = _http_json("GET", f"/v1/videos/{video_id}", timeout=30)
+                state = status.get("status")
+                if state == "completed":
+                    break
+                if state == "failed":
+                    raise RuntimeError(f"SGLang video job failed: {status}")
+                time.sleep(2)
 
-        submitted = _http_json("POST", "/v1/videos", payload, timeout=60)
-        video_id = submitted["id"]
-        while True:
-            status = _http_json("GET", f"/v1/videos/{video_id}", timeout=30)
-            state = status.get("status")
-            if state == "completed":
-                break
-            if state == "failed":
-                raise RuntimeError(f"SGLang video job failed: {status}")
-            time.sleep(2)
-
-        output_path = output_dir / "video.mp4"
-        with urllib.request.urlopen(
-            f"{SGLANG_BASE_URL}/v1/videos/{video_id}/content", timeout=10 * 60
-        ) as response, output_path.open("wb") as handle:
-            shutil.copyfileobj(response, handle, length=8 * 1024 * 1024)
+            _emit_job(job_id, "fetching_output", detail={"sglang_video_id": video_id})
+            output_path = output_dir / "video.mp4"
+            with urllib.request.urlopen(
+                f"{SGLANG_BASE_URL}/v1/videos/{video_id}/content", timeout=10 * 60
+            ) as response, output_path.open("wb") as handle:
+                shutil.copyfileobj(response, handle, length=8 * 1024 * 1024)
+        except Exception as exc:
+            _emit_job(
+                job_id,
+                "failed",
+                extra={"error": f"{type(exc).__name__}: {exc}"},
+                persist_volume=True,
+            )
+            raise
 
         record = {
             "schema": 1,
@@ -1079,6 +1181,13 @@ class H3Worker:
         )
         media_volume.commit()
         compile_volume.commit()
+        relative_output = str(output_path.relative_to(MEDIA_MOUNT))
+        _emit_job(
+            job_id,
+            "succeeded",
+            extra={"output_path": relative_output},
+            persist_volume=True,
+        )
         return record
 
     @modal.exit()

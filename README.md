@@ -9,4 +9,8 @@
 
 冷启动目标是 snapshot restore 到 `/health=200`（`volume_load_seconds`）。120GB 权重只放在 Volume 上，GPU snapshot 只保存已初始化的 SGLang/torch。当前基线约 97.5 秒，下一步见 `backend/NEXT_COLD_START.md`。
 
+迭代调试不要反复跑完整冷启动，也不要给 agent 搭 SSH。用持久 Sandbox
+短 timeout `exec`：`python -m tools.modal_devbox`，规则见 [`AGENTS.md`](AGENTS.md)。
+完整 snapshot 验收只在增量探针通过后再跑。
+
 从零部署与 API 用法见 [`backend/README.md`](backend/README.md)。

@@ -216,7 +216,10 @@ Uvicorn running on http://127.0.0.1:30010
         module_source = inspect.getsource(modal_app_mod)
         class_index = module_source.index("class H3Worker")
         decorator = module_source[max(0, class_index - 900) : class_index]
-        self.assertIn('experimental_options={"enable_gpu_snapshot": True}', decorator)
+        self.assertIn("enable_gpu_snapshot", decorator)
+        from backend.modal_app import ENABLE_GPU_SNAPSHOT as gpu_snapshot_flag
+
+        self.assertTrue(gpu_snapshot_flag)
         self.assertIn("ServerThread(", module_source)
         self.assertIn("install_inprocess_monolithic_launch", module_source)
         self.assertIn("_prepare_server_args_from_values", module_source)
