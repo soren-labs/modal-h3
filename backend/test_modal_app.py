@@ -208,20 +208,47 @@ Uvicorn running on http://127.0.0.1:30010
         self.assertEqual(server.exitcode, 1)
         self.assertIsInstance(server.error, RuntimeError)
 
-    def test_h3worker_enables_gpu_snapshot(self) -> None:
+    def test_h3worker_cpu_memory_snapshot_by_default(self) -> None:
         import inspect
+        import os
 
         from backend import modal_app as modal_app_mod
+        from backend.modal_app import ENABLE_GPU_SNAPSHOT as gpu_snapshot_flag
+        from backend.modal_app import _clear_cpu_snapshot_cuda_env
 
         module_source = inspect.getsource(modal_app_mod)
         class_index = module_source.index("class H3Worker")
         decorator = module_source[max(0, class_index - 900) : class_index]
-        self.assertIn('experimental_options={"enable_gpu_snapshot": True}', decorator)
+        self.assertIn("enable_memory_snapshot=True", decorator)
+        self.assertIn("enable_gpu_snapshot", decorator)
+        self.assertFalse(gpu_snapshot_flag)
+        self.assertIn("_revive_cuda_after_cpu_snapshot", module_source)
+        self.assertIn("_clear_cpu_snapshot_cuda_env", module_source)
+        self.assertIn("restored_from_snapshot", module_source)
         self.assertIn("ServerThread(", module_source)
         self.assertIn("install_inprocess_monolithic_launch", module_source)
         self.assertIn("_prepare_server_args_from_values", module_source)
         self.assertNotIn("class SnapshotProbe", module_source)
         self.assertNotIn("class GpuRuntimeSnapshotProbe", module_source)
+
+        old_cuda = os.environ.get("CUDA_VISIBLE_DEVICES")
+        old_nv = os.environ.get("NVIDIA_VISIBLE_DEVICES")
+        try:
+            os.environ["CUDA_VISIBLE_DEVICES"] = "none"
+            os.environ["NVIDIA_VISIBLE_DEVICES"] = "void"
+            report = _clear_cpu_snapshot_cuda_env()
+            self.assertIsNone(os.environ.get("CUDA_VISIBLE_DEVICES"))
+            self.assertIsNone(os.environ.get("NVIDIA_VISIBLE_DEVICES"))
+            self.assertEqual(report["before"]["CUDA_VISIBLE_DEVICES"], "none")
+        finally:
+            if old_cuda is None:
+                os.environ.pop("CUDA_VISIBLE_DEVICES", None)
+            else:
+                os.environ["CUDA_VISIBLE_DEVICES"] = old_cuda
+            if old_nv is None:
+                os.environ.pop("NVIDIA_VISIBLE_DEVICES", None)
+            else:
+                os.environ["NVIDIA_VISIBLE_DEVICES"] = old_nv
 
     def test_account_adaln_skip_counts_projection_bytes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -294,6 +321,35 @@ Uvicorn running on http://127.0.0.1:30010
             payload = json.loads(log.read_text().splitlines()[0])
             self.assertEqual(payload["phase"], "spawn_child_start")
             self.assertEqual(payload["pid"], 7)
+
+
+class SnapshotCoverageTests(unittest.TestCase):
+    def test_classify_boot_hit_vs_miss(self) -> None:
+        from backend.warmup_snapshot_coverage import classify_boot, gpu_fingerprint
+
+        self.assertEqual(
+            classify_boot({"healthy": True, "restored_from_snapshot": True}),
+            "hit",
+        )
+        self.assertEqual(
+            classify_boot({"healthy": True, "restored_from_snapshot": False}),
+            "miss",
+        )
+        self.assertEqual(classify_boot({"healthy": False}), "failed")
+        self.assertEqual(
+            gpu_fingerprint(
+                {
+                    "snapshot_runtime": {
+                        "cuda": {
+                            "cpu_snapshot_env": {
+                                "after": {"NVIDIA_VISIBLE_DEVICES": "GPU-abc"}
+                            }
+                        }
+                    }
+                }
+            ),
+            "GPU-abc",
+        )
 
 
 if __name__ == "__main__":

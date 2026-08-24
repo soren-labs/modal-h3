@@ -4,6 +4,7 @@ import json
 import os
 import resource
 import shutil
+import socket
 import subprocess
 import sys
 import threading
@@ -11,9 +12,9 @@ import time
 import urllib.error
 import urllib.request
 import uuid
-from dataclasses import asdict, dataclass
+from dataclasses import asdict
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 
 import modal
 
@@ -42,6 +43,13 @@ from backend.constants import (
     COMPILE_VOLUME_NAME,
     MEDIA_VOLUME_NAME,
     MODEL_VOLUME_NAME,
+)
+from backend.generation import (
+    PRESETS,
+    ModeName,
+    Preset,
+    PresetName,
+    TaskName,
 )
 
 MODEL_MOUNT = Path("/models")
@@ -81,6 +89,13 @@ WORKER_TIMEOUT_SECONDS = 60 * 60
 
 # Phase 0 callers should set this explicitly while measuring cold/warm starts.
 KEEP_WARM_SECONDS = int(os.environ.get("H3_KEEP_WARM_SECONDS", "600"))
+# GPU snapshots hang this account on NCCL restore. Default is a CPU memory
+# snapshot: snap=True never touches CUDA, snap=False revives CUDA on the B300.
+ENABLE_GPU_SNAPSHOT = os.environ.get("H3_ENABLE_GPU_SNAPSHOT", "0").lower() in {
+    "1",
+    "true",
+    "yes",
+}
 
 model_volume = modal.Volume.from_name(MODEL_VOLUME_NAME, create_if_missing=True)
 media_volume = modal.Volume.from_name(MEDIA_VOLUME_NAME, create_if_missing=True)
@@ -106,46 +121,20 @@ runtime_image = (
     .apt_install("curl", "ffmpeg", "jq")
     # Keep the SGLang image's internally matched Transformers/Hub versions.
     .uv_pip_install("httpx==0.28.1")
-    .env({"TORCHINDUCTOR_COMPILE_THREADS": "1"})
+    .env(
+        {
+            "TORCHINDUCTOR_COMPILE_THREADS": "1",
+            # xformers import otherwise calls torch.cuda.get_device_capability
+            # during CPU snapshots and poisons restore (0 GPUs).
+            "XFORMERS_ENABLE_TRITON": "1",
+            # Bake the deploy-time flag into the image so the remote worker
+            # matches the decorator. Local os.environ is not visible remotely.
+            "H3_ENABLE_GPU_SNAPSHOT": "1" if ENABLE_GPU_SNAPSHOT else "0",
+        }
+    )
 )
 
 app = modal.App(APP_NAME)
-
-
-PresetName = Literal["base_reference", "base_fast", "turbo"]
-TaskName = Literal["t2va", "fl2va"]
-ModeName = Literal["base", "turbo"]
-
-
-@dataclass(frozen=True)
-class Preset:
-    name: PresetName
-    mode: Literal["base", "turbo"]
-    num_inference_steps: int
-    duration_seconds: float = 5.0
-    short_edge: int = 768
-    aspect_ratio: str = "16:9"
-    flow_shift: float = 12.0
-    audio_flow_shift: float = 3.0
-
-
-PRESETS: dict[PresetName, Preset] = {
-    "base_reference": Preset(
-        name="base_reference",
-        mode="base",
-        num_inference_steps=50,
-    ),
-    "base_fast": Preset(
-        name="base_fast",
-        mode="base",
-        num_inference_steps=21,
-    ),
-    "turbo": Preset(
-        name="turbo",
-        mode="turbo",
-        num_inference_steps=9,
-    ),
-}
 
 
 def _manifest_payload() -> dict[str, Any]:
@@ -647,6 +636,46 @@ def _prepare_server_args_from_values(argument_values: list[str]) -> Any:
     return ServerArgs.from_cli_args(raw_args, unknown_args)
 
 
+def _configure_snapshot_distributed_env() -> None:
+    """Reset torch.distributed rendezvous after GPU-snapshot restore.
+
+    Snapshot restore can keep MASTER_ADDR/PORT and NCCL communicator IDs from
+    the snapshot-build host. Reusing them makes NCCL init_process_group hang
+    in-process (0% GPU). Bind a fresh localhost TCP store and disable NCCL
+    features that CRIU cannot restore. Keep the NCCL backend: a gloo process
+    group crashes later when SGLang applies ProcessGroupNCCL.Options.
+    """
+
+    for key in (
+        "MASTER_ADDR",
+        "MASTER_PORT",
+        "RANK",
+        "WORLD_SIZE",
+        "LOCAL_RANK",
+        "GROUP_RANK",
+        "ROLE_RANK",
+        "ROLE_WORLD_SIZE",
+        "TORCHELASTIC_RUN_ID",
+        "TORCHELASTIC_RESTART_COUNT",
+        "NCCL_COMM_ID",
+        "NCCL_COMM_ID_LIST",
+    ):
+        os.environ.pop(key, None)
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.close()
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    os.environ["WORLD_SIZE"] = "1"
+    os.environ["RANK"] = "0"
+    os.environ["LOCAL_RANK"] = "0"
+    os.environ.setdefault("NCCL_CUMEM_ENABLE", "0")
+    os.environ.setdefault("NCCL_SHM_DISABLE", "1")
+    os.environ.setdefault("NCCL_P2P_DISABLE", "1")
+    os.environ.setdefault("NCCL_IB_DISABLE", "1")
+
+
 def _configure_compile_cache_env() -> None:
     """Redirect JIT caches only after Modal has mounted the cache Volume."""
 
@@ -680,27 +709,79 @@ def _timed_import(module_name: str) -> float:
     return time.perf_counter() - started
 
 
-def _preload_gpu_snapshot_runtime() -> dict[str, float]:
-    """Import restore-path modules while the GPU snapshot is being built.
+_CUDA_ABSENT_VALUES = frozenset({"", "none", "void", "null", "-1"})
 
-    launch_server alone leaves uvicorn/FastAPI and sglang.srt out of the
+
+def _clear_cpu_snapshot_cuda_env() -> dict[str, Any]:
+    """Drop snapshot-inherited CUDA hides such as CUDA_VISIBLE_DEVICES=none."""
+
+    before = {
+        "CUDA_VISIBLE_DEVICES": os.environ.get("CUDA_VISIBLE_DEVICES"),
+        "NVIDIA_VISIBLE_DEVICES": os.environ.get("NVIDIA_VISIBLE_DEVICES"),
+    }
+    for key in ("CUDA_VISIBLE_DEVICES", "NVIDIA_VISIBLE_DEVICES"):
+        val = os.environ.get(key)
+        if val is not None and str(val).strip().lower() in _CUDA_ABSENT_VALUES:
+            os.environ.pop(key, None)
+    return {
+        "before": before,
+        "after": {
+            "CUDA_VISIBLE_DEVICES": os.environ.get("CUDA_VISIBLE_DEVICES"),
+            "NVIDIA_VISIBLE_DEVICES": os.environ.get("NVIDIA_VISIBLE_DEVICES"),
+        },
+    }
+
+
+def _revive_cuda_after_cpu_snapshot() -> dict[str, Any]:
+    """Make CUDA visible after a CPU memory snapshot restore.
+
+    Modal CPU snapshots hide the GPU. Any torch.cuda query during snap=True
+    initializes CUDA with zero devices, and restore then raises
+    "No CUDA GPUs are available". Clear the inherited env, then import torch
+    for the first time and require a live GPU before starting SGLang.
+    """
+
+    env_report = _clear_cpu_snapshot_cuda_env()
+    import torch  # first import: snap=True must not have loaded torch
+
+    _ = torch.cuda
+    state = _cuda_runtime_state(allocate=True)
+    state["cpu_snapshot_env"] = env_report
+    if not state.get("cuda_available") or int(state.get("device_count") or 0) < 1:
+        raise RuntimeError(
+            "CPU snapshot restore did not see a GPU after CUDA revive: "
+            f"{json.dumps(state, default=str)}"
+        )
+    return state
+
+
+def _preload_snapshot_runtime(*, gpu_touching: bool) -> dict[str, float]:
+    """Import restore-path modules. GPU-touching imports are opt-in.
+
+    launch_server alone leaves uvicorn/FastAPI and sglang.srt out of a GPU
     snapshot. Restore then pays ~12s before dispatch and ~17s inside dist
-    init, much of it first-time imports.
+    init, much of it first-time imports. CPU snapshots must not import
+    torch/sglang here: that poisons CUDA for restore.
     """
 
     timings: dict[str, float] = {
-        "launch_server": _import_serving_runtime(),
         "uvicorn": _timed_import("uvicorn"),
-        "http_server": _timed_import(
-            "sglang.multimodal_gen.runtime.entrypoints.http_server"
-        ),
-        "trace_wrapper": _timed_import(
-            "sglang.multimodal_gen.runtime.utils.trace_wrapper"
-        ),
-        "srt_parallel_state": _timed_import("sglang.srt.distributed.parallel_state"),
-        "srt_runtime_context": _timed_import("sglang.srt.runtime_context"),
-        "srt_server_args": _timed_import("sglang.srt.server_args"),
     }
+    if not gpu_touching:
+        timings["total"] = timings["uvicorn"]
+        return timings
+    timings["launch_server"] = _import_serving_runtime()
+    timings["http_server"] = _timed_import(
+        "sglang.multimodal_gen.runtime.entrypoints.http_server"
+    )
+    timings["trace_wrapper"] = _timed_import(
+        "sglang.multimodal_gen.runtime.utils.trace_wrapper"
+    )
+    timings["srt_parallel_state"] = _timed_import(
+        "sglang.srt.distributed.parallel_state"
+    )
+    timings["srt_runtime_context"] = _timed_import("sglang.srt.runtime_context")
+    timings["srt_server_args"] = _timed_import("sglang.srt.server_args")
     for optional in (
         "sglang.srt.distributed.device_communicators.pynccl",
         "sglang.srt.distributed.device_communicators.custom_all_reduce",
@@ -717,6 +798,40 @@ def _preload_gpu_snapshot_runtime() -> dict[str, float]:
         value for value in timings.values() if isinstance(value, float) and value > 0
     )
     return timings
+
+
+def _emit_job(
+    job_id: str | None,
+    phase: str,
+    *,
+    detail: dict[str, Any] | None = None,
+    extra: dict[str, Any] | None = None,
+    persist_volume: bool = False,
+) -> None:
+    if not job_id:
+        return
+    try:
+        from backend.jobs.lifecycle import JobPhase
+        from backend.jobs.store import production_store
+
+        production_store().append(
+            job_id,
+            JobPhase(phase),
+            detail=detail,
+            extra=extra,
+            persist_volume=persist_volume,
+        )
+    except Exception as exc:  # noqa: BLE001
+        print(
+            json.dumps(
+                {
+                    "phase": "job_emit_error",
+                    "job_id": job_id,
+                    "error": f"{type(exc).__name__}: {exc}",
+                }
+            ),
+            flush=True,
+        )
 
 
 def _run_sglang_server_process(argument_values: list[str], log_path: str) -> None:
@@ -793,7 +908,7 @@ def _run_sglang_server_process(argument_values: list[str], log_path: str) -> Non
     startup_timeout=WORKER_STARTUP_TIMEOUT_SECONDS,
     timeout=WORKER_TIMEOUT_SECONDS,
     enable_memory_snapshot=True,
-    experimental_options={"enable_gpu_snapshot": True},
+    experimental_options={"enable_gpu_snapshot": ENABLE_GPU_SNAPSHOT},
 )
 class H3Worker:
     mode: str = modal.parameter(default="base")
@@ -807,44 +922,67 @@ class H3Worker:
         self.snapshot_build_started_at = time.time()
         build_started = time.monotonic()
         _configure_compile_cache_env()
+        _configure_snapshot_distributed_env()
 
-        # Import the serving runtime with a real GPU visible so restore can
-        # reuse CUDA in-process. Do not read safetensors or construct the model.
         import importlib.metadata
 
-        import sglang
-        preload_timings = _preload_gpu_snapshot_runtime()
-        serving_runtime_import_seconds = float(preload_timings.get("launch_server", 0.0))
-        prepare_started = time.perf_counter()
         self.server_argument_values = _server_argument_values(self.mode)
-        warmed_values, _adaln_info = _restore_server_argument_values(
-            self.server_argument_values
-        )
-        _prepare_server_args_from_values(warmed_values)
-        preload_timings["prepare_server_args"] = time.perf_counter() - prepare_started
-        cuda_snapshot = _cuda_runtime_state(allocate=True)
-
         distribution_versions: dict[str, str] = {}
         for name in ("torch", "transformers", "diffusers", "sglang"):
             try:
                 distribution_versions[name] = importlib.metadata.version(name)
             except importlib.metadata.PackageNotFoundError:
                 distribution_versions[name] = "not-installed"
+
+        if ENABLE_GPU_SNAPSHOT:
+            # GPU snapshot: import the serving runtime with a real B300 so
+            # restore can reuse CUDA in-process. Do not read safetensors.
+            import sglang
+
+            preload_timings = _preload_snapshot_runtime(gpu_touching=True)
+            prepare_started = time.perf_counter()
+            warmed_values, _adaln_info = _restore_server_argument_values(
+                self.server_argument_values
+            )
+            _prepare_server_args_from_values(warmed_values)
+            preload_timings["prepare_server_args"] = (
+                time.perf_counter() - prepare_started
+            )
+            cuda_snapshot = _cuda_runtime_state(allocate=True)
+            sglang_version = str(getattr(sglang, "__version__", "unknown"))
+        else:
+            # CPU snapshot has no GPU. Do not import torch/sglang or call
+            # ServerArgs: that initializes CUDA with zero devices and restore
+            # raises "No CUDA GPUs are available".
+            os.environ.setdefault("PYTORCH_NVML_BASED_CUDA_CHECK", "1")
+            preload_timings = _preload_snapshot_runtime(gpu_touching=False)
+            cuda_snapshot = {
+                "deferred_until_restore": True,
+                "reason": "cpu_memory_snapshot_no_gpu",
+            }
+            sglang_version = "deferred"
+
+        serving_runtime_import_seconds = float(
+            preload_timings.get("launch_server", 0.0)
+        )
         self.snapshot_runtime = {
-            "sglang": str(getattr(sglang, "__version__", "unknown")),
+            "sglang": sglang_version,
             "python": sys.version.split()[0],
             "serving_runtime_module": SERVING_RUNTIME_MODULE,
             "serving_runtime_import_seconds": serving_runtime_import_seconds,
             "preload_timings": preload_timings,
             "max_rss_mib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024,
             "distributions": distribution_versions,
+            "enable_gpu_snapshot": ENABLE_GPU_SNAPSHOT,
+            "snapshot_kind": "gpu" if ENABLE_GPU_SNAPSHOT else "cpu_memory",
             "cuda": cuda_snapshot,
             "weights_loaded": False,
         }
         compile_volume.commit()
         self.snapshot_build_seconds = time.monotonic() - build_started
+        kind = self.snapshot_runtime["snapshot_kind"]
         print(
-            f"GPU runtime snapshot ready: mode={self.mode} "
+            f"{kind} runtime snapshot ready: mode={self.mode} "
             f"build_seconds={self.snapshot_build_seconds:.3f} "
             f"cuda_available={cuda_snapshot.get('cuda_available')}",
             flush=True,
@@ -854,6 +992,24 @@ class H3Worker:
     def load_weights_from_volume(self) -> None:
         load_started = time.monotonic()
         self.container_started_at = time.time()
+        _configure_snapshot_distributed_env()
+        cuda_revive: dict[str, Any] | None = None
+        if not ENABLE_GPU_SNAPSHOT:
+            cuda_revive = _revive_cuda_after_cpu_snapshot()
+            restore_preload = _preload_snapshot_runtime(gpu_touching=True)
+            snapshot_runtime = getattr(self, "snapshot_runtime", None)
+            if isinstance(snapshot_runtime, dict):
+                snapshot_runtime = dict(snapshot_runtime)
+                snapshot_runtime["cuda"] = cuda_revive
+                snapshot_runtime["restore_preload"] = restore_preload
+                self.snapshot_runtime = snapshot_runtime
+        create_started = float(
+            getattr(self, "snapshot_build_started_at", self.container_started_at)
+        )
+        build_seconds = float(getattr(self, "snapshot_build_seconds", 0.0) or 0.0)
+        self.restored_from_snapshot = (self.container_started_at - create_started) > (
+            build_seconds + 8.0
+        )
         # Bootstrap verifies the immutable, pinned Volume before deployment. Do
         # not spend cold-start metadata round trips rewalking it here.
         self.model_validation = {
@@ -865,6 +1021,13 @@ class H3Worker:
             "serving_runtime_preloaded": SERVING_RUNTIME_MODULE in sys.modules,
             "prefetch_enabled": prefetch_enabled(PREFETCH_FLAG_PATH),
             "prefetch_workers": prefetch_workers(),
+            "restored_from_snapshot": self.restored_from_snapshot,
+            "enable_gpu_snapshot": ENABLE_GPU_SNAPSHOT,
+            "cuda_available_after_revive": (
+                None
+                if cuda_revive is None
+                else bool(cuda_revive.get("cuda_available"))
+            ),
         }
         argument_values, adaln_info = _restore_server_argument_values(
             self.server_argument_values
@@ -929,7 +1092,8 @@ class H3Worker:
         print(
             f"Volume-backed worker ready: mode={self.mode} "
             f"load_seconds={self.volume_load_seconds:.3f} "
-            f"prefetch={self.fork_restore['prefetch_enabled']}",
+            f"prefetch={self.fork_restore['prefetch_enabled']} "
+            f"restored_from_snapshot={self.restored_from_snapshot}",
             flush=True,
         )
 
@@ -942,6 +1106,7 @@ class H3Worker:
             "snapshot_build_started_at": self.snapshot_build_started_at,
             "snapshot_build_seconds": self.snapshot_build_seconds,
             "volume_load_seconds": self.volume_load_seconds,
+            "restored_from_snapshot": getattr(self, "restored_from_snapshot", False),
             "model_validation": self.model_validation,
             "snapshot_runtime": self.snapshot_runtime,
             "fork_restore": getattr(self, "fork_restore", {}),
@@ -962,6 +1127,7 @@ class H3Worker:
         seed: int = 1101,
         first_frame: str | None = None,
         last_frame: str | None = None,
+        job_id: str | None = None,
     ) -> dict[str, Any]:
         if preset_name not in PRESETS:
             raise ValueError(f"Unknown preset {preset_name!r}; choose {sorted(PRESETS)}")
@@ -980,6 +1146,15 @@ class H3Worker:
                 f"preset {preset_name!r} requires mode={preset.mode!r}; "
                 f"this worker is mode={self.mode!r}"
             )
+
+        media_volume.reload()
+        _emit_job(
+            job_id,
+            "worker_restore",
+            extra={"volume_load_seconds": getattr(self, "volume_load_seconds", None)},
+            detail={"mode": self.mode},
+        )
+        _emit_job(job_id, "worker_ready")
 
         conditions: list[dict[str, Any]] = []
         if first_frame:
@@ -1031,23 +1206,33 @@ class H3Worker:
         output_dir.mkdir(parents=True, exist_ok=False)
         compile_before = _compile_cache_snapshot()
         request_started = time.monotonic()
+        try:
+            _emit_job(job_id, "generating", detail={"preset": preset_name, "task": task})
+            submitted = _http_json("POST", "/v1/videos", payload, timeout=60)
+            video_id = submitted["id"]
+            while True:
+                status = _http_json("GET", f"/v1/videos/{video_id}", timeout=30)
+                state = status.get("status")
+                if state == "completed":
+                    break
+                if state == "failed":
+                    raise RuntimeError(f"SGLang video job failed: {status}")
+                time.sleep(2)
 
-        submitted = _http_json("POST", "/v1/videos", payload, timeout=60)
-        video_id = submitted["id"]
-        while True:
-            status = _http_json("GET", f"/v1/videos/{video_id}", timeout=30)
-            state = status.get("status")
-            if state == "completed":
-                break
-            if state == "failed":
-                raise RuntimeError(f"SGLang video job failed: {status}")
-            time.sleep(2)
-
-        output_path = output_dir / "video.mp4"
-        with urllib.request.urlopen(
-            f"{SGLANG_BASE_URL}/v1/videos/{video_id}/content", timeout=10 * 60
-        ) as response, output_path.open("wb") as handle:
-            shutil.copyfileobj(response, handle, length=8 * 1024 * 1024)
+            _emit_job(job_id, "fetching_output", detail={"sglang_video_id": video_id})
+            output_path = output_dir / "video.mp4"
+            with urllib.request.urlopen(
+                f"{SGLANG_BASE_URL}/v1/videos/{video_id}/content", timeout=10 * 60
+            ) as response, output_path.open("wb") as handle:
+                shutil.copyfileobj(response, handle, length=8 * 1024 * 1024)
+        except Exception as exc:
+            _emit_job(
+                job_id,
+                "failed",
+                extra={"error": f"{type(exc).__name__}: {exc}"},
+                persist_volume=True,
+            )
+            raise
 
         record = {
             "schema": 1,
@@ -1079,6 +1264,13 @@ class H3Worker:
         )
         media_volume.commit()
         compile_volume.commit()
+        relative_output = str(output_path.relative_to(MEDIA_MOUNT))
+        _emit_job(
+            job_id,
+            "succeeded",
+            extra={"output_path": relative_output},
+            persist_volume=True,
+        )
         return record
 
     @modal.exit()

@@ -1,0 +1,35 @@
+{
+  "date": "2026-08-20",
+  "app_id": "ap-apZ5AvWrwCs4uHak2wICtd",
+  "stopped_early": true,
+  "modal_docs": "GPU functions need about 2-3 snapshots per GPU type. Snapshots are per parameterized pool (base vs turbo).",
+  "base": {
+    "covered": true,
+    "consecutive_hits_at_stop": 3,
+    "snapshots_seen": 2,
+    "recent_boots": [
+      {"source": "measure_restore", "kind": "miss", "gpu": "GPU-64513ba3", "volume_load_seconds": 63.84, "note": "first snapshot create"},
+      {"source": "measure_restore", "kind": "hit", "gpu": "GPU-64513ba3", "volume_load_seconds": 65.97},
+      {"source": "measure_restore", "kind": "miss", "gpu": "GPU-35312c8e", "volume_load_seconds": 154.23, "note": "second worker type recapture"},
+      {"source": "coverage", "kind": "hit", "gpu": "GPU-779a799a", "volume_load_seconds": 64.04},
+      {"source": "coverage", "kind": "hit", "gpu": "GPU-779a799a", "volume_load_seconds": 63.89},
+      {"source": "coverage", "kind": "hit", "gpu": "GPU-779a799a", "volume_load_seconds": 64.43}
+    ],
+    "hit_rate_after_first_snapshot": "4/5"
+  },
+  "turbo": {
+    "covered": "partial_2_of_2_to_3",
+    "consecutive_hits_at_stop": 2,
+    "snapshots_seen": 2,
+    "recent_boots": [
+      {"kind": "miss", "gpu": "GPU-e7a05609", "volume_load_seconds": 74.80, "note": "turbo first snapshot"},
+      {"kind": "hit", "gpu": "GPU-e7a05609", "volume_load_seconds": 76.59},
+      {"kind": "hit", "gpu": "GPU-e7a05609", "volume_load_seconds": 69.95},
+      {"kind": "miss", "gpu": "GPU-f2f3bb2d", "volume_load_seconds": 254.05, "note": "second turbo worker type; this is the 200s class"},
+      {"kind": "hit", "gpu": "GPU-e7a05609", "volume_load_seconds": 70.39},
+      {"kind": "hit", "gpu": "GPU-e7a05609", "volume_load_seconds": 70.08}
+    ],
+    "hit_rate_after_first_snapshot": "4/5",
+    "unconfirmed_restore_on": "GPU-f2f3bb2d worker type (snapshot created, restore not re-tested)"
+  }
+}

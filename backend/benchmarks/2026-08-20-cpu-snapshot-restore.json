@@ -1,0 +1,80 @@
+{
+  "date": "2026-08-20",
+  "account": "sorenlab2026",
+  "app": "minimax-h3-fl2va",
+  "app_id": "ap-apZ5AvWrwCs4uHak2wICtd",
+  "metric": "restore_to_healthy_seconds",
+  "target_seconds": 90,
+  "keep": "Do not modal deploy or modal app stop this worker. Redeploy discards the snapshot. Containers may stay at 0.",
+  "notes": "volume_load_seconds is restore→healthy. client_wall includes B300 queue and is not the acceptance metric. Weights stay on Volume. CPU memory snapshot: snap=True does not import torch/sglang; snap=False clears CUDA env and loads weights. The 59.7s figure from earlier today was a snapshot-create fallback and is not a score.",
+  "flags": {
+    "prefetch": true,
+    "adaln_cache": false,
+    "enable_gpu_snapshot": false,
+    "snapshot_kind": "cpu_memory",
+    "inner_worker": "inprocess_thread",
+    "H3_KEEP_WARM_SECONDS": 20
+  },
+  "invalid_earlier_claim": {
+    "label": "fallback_misreported_as_59s",
+    "why": "CPU snap=True called ServerArgs with CUDA_VISIBLE_DEVICES=none, snapshot create failed, Modal fell back to a normal B300, and the code only timed snap=False."
+  },
+  "create": {
+    "label": "cpu_snapshot_create_not_scored",
+    "container": "ta-01M0F1BGSFNPP0M0XHM42RFF0R",
+    "gpu": "GPU-64513ba3-47ad-0283-8333-9ddfd1bb0add",
+    "snapshot_build_seconds": 0.059,
+    "volume_load_seconds": 63.84,
+    "client_wall_seconds": 106.637,
+    "restored_from_snapshot": false,
+    "healthy": true,
+    "log": "Creating CPU memory snapshot for Function. Snapshot created. Restoring Function from memory snapshot."
+  },
+  "baseline": {
+    "label": "cpu_memory_snapshot_restore",
+    "deployed": true,
+    "reusable": true,
+    "container": "ta-01M0F1F6KSRYRZBGJ29C7H5NYR",
+    "gpu": "GPU-64513ba3-47ad-0283-8333-9ddfd1bb0add",
+    "healthy": true,
+    "restored_from_snapshot": true,
+    "snapshot_kind": "cpu_memory",
+    "snapshot_build_seconds": 0.059,
+    "snapshot_build_started_at": 1787211140.7842433,
+    "container_started_at": 1787211260.6930623,
+    "volume_load_seconds": 65.966,
+    "health_ready_seconds": 36.293,
+    "client_wall_seconds": 97.094,
+    "meets_90s_target": true,
+    "cuda_available": true,
+    "in_process_alloc_ok": true,
+    "log": "Restoring Function from memory snapshot. (no Creating CPU memory snapshot)",
+    "restore_preload_seconds": {
+      "launch_server": 26.278,
+      "total": 26.289
+    },
+    "prefetch_seconds": 8.31,
+    "prefetch_gib_per_second": 16.141,
+    "phases_seconds": {
+      "cli_import": 4.66,
+      "cuda_init": 0.12,
+      "dist_init": 1.12,
+      "text_encoder": 10.637,
+      "transformer": 15.284,
+      "audio_vae": 0.468,
+      "video_vae": 2.493
+    }
+  },
+  "confirm_recapture": {
+    "label": "modal_second_worker_type_snapshot_create",
+    "why": "Modal recaptures memory snapshots per underlying worker type (2-3 per GPU type). Confirm landed on a different B300 (different GPU UUID), so it created another CPU snapshot instead of restoring the first one. This does not invalidate the first snapshot.",
+    "container": "ta-01M0F1JP7ZX11MQFDZGJGHAABR",
+    "gpu": "GPU-35312c8e-cea5-becd-ed06-bca65b9afb78",
+    "restored_from_snapshot": false,
+    "snapshot_build_seconds": 0.15,
+    "volume_load_seconds": 154.23,
+    "client_wall_seconds": 190.398,
+    "healthy": true,
+    "not_a_score": true
+  }
+}

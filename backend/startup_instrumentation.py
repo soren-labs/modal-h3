@@ -102,13 +102,45 @@ def _install_loader_patches(origin: float) -> None:
         return result
 
     def wrapped_dist(*args: Any, **kwargs: Any) -> Any:
+        import datetime
+        import socket
+
+        import torch.distributed as dist
+
         started = time.perf_counter()
         emit_phase(
             "dist_init_start",
             seconds=started - origin,
             tp_size=kwargs.get("tp_size", args[0] if args else None),
+            master_addr=os.environ.get("MASTER_ADDR"),
+            master_port=os.environ.get("MASTER_PORT"),
         )
-        result = original_dist(*args, **kwargs)
+        original_init = dist.init_process_group
+
+        def init_process_group(*pg_args: Any, **pg_kwargs: Any) -> Any:
+            pg_kwargs.pop("device_id", None)
+            pg_kwargs.setdefault("timeout", datetime.timedelta(seconds=90))
+            init_method = pg_kwargs.get("init_method")
+            if init_method in (None, "env://"):
+                sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                sock.bind(("127.0.0.1", 0))
+                port = sock.getsockname()[1]
+                sock.close()
+                pg_kwargs["init_method"] = f"tcp://127.0.0.1:{port}"
+            emit_phase(
+                "dist_init_pg",
+                seconds=time.perf_counter() - origin,
+                backend=str(pg_kwargs.get("backend", pg_args[0] if pg_args else None)),
+                init_method=str(pg_kwargs.get("init_method")),
+                world_size=str(pg_kwargs.get("world_size")),
+            )
+            return original_init(*pg_args, **pg_kwargs)
+
+        dist.init_process_group = init_process_group  # type: ignore[method-assign]
+        try:
+            result = original_dist(*args, **kwargs)
+        finally:
+            dist.init_process_group = original_init  # type: ignore[method-assign]
         emit_phase("dist_init_done", seconds=time.perf_counter() - origin)
         return result
 
