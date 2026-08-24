@@ -543,6 +543,136 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _optional_sha256(path: Path | None) -> str | None:
+    if path is None or not path.is_file():
+        return None
+    return _sha256(path)
+
+
+def _modal_container_id() -> str | None:
+    return os.environ.get("MODAL_TASK_ID") or os.environ.get("MODAL_CONTAINER_ID") or None
+
+
+def _gpu_device_name() -> str | None:
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            return torch.cuda.get_device_name(0)
+    except Exception:
+        return None
+    return None
+
+
+def _gpu_uuid() -> str | None:
+    try:
+        result = subprocess.run(
+            ["nvidia-smi", "--query-gpu=uuid", "--format=csv,noheader"],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except Exception:
+        return None
+    lines = result.stdout.strip().splitlines()
+    if not lines:
+        return None
+    uuid_text = lines[0].strip()
+    return uuid_text or None
+
+
+def _peak_gpu_memory_gib() -> float | None:
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            return round(torch.cuda.max_memory_allocated(0) / 1024**3, 3)
+    except Exception:
+        return None
+    return None
+
+
+_DENOISE_TIMING_KEYS = ("denoise_seconds", "denoise_time", "denoise_s", "denoise")
+_DECODE_TIMING_KEYS = ("decode_seconds", "decode_time", "decode_s", "decode")
+_SGLANG_TIMING_BAGS = ("stats", "timings", "metrics")
+
+
+def _numeric_seconds(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value)
+
+
+def _timing_bags(status: dict[str, Any]) -> list[dict[str, Any]]:
+    bags = [status]
+    for nest in _SGLANG_TIMING_BAGS:
+        inner = status.get(nest)
+        if not isinstance(inner, dict):
+            continue
+        bags.append(inner)
+        for nested_nest in _SGLANG_TIMING_BAGS:
+            deeper = inner.get(nested_nest)
+            if isinstance(deeper, dict):
+                bags.append(deeper)
+    return bags
+
+
+def _extract_timing(status: dict[str, Any], keys: tuple[str, ...]) -> float | None:
+    for bag in _timing_bags(status):
+        for key in keys:
+            if key not in bag:
+                continue
+            seconds = _numeric_seconds(bag[key])
+            if seconds is not None:
+                return seconds
+    return None
+
+
+def _sglang_timings(status: dict[str, Any] | None) -> dict[str, Any]:
+    if not isinstance(status, dict):
+        return {
+            "denoise_seconds": None,
+            "decode_seconds": None,
+            "source": "sglang_status_missing",
+        }
+    denoise = _extract_timing(status, _DENOISE_TIMING_KEYS)
+    decode = _extract_timing(status, _DECODE_TIMING_KEYS)
+    if denoise is None and decode is None:
+        return {
+            "denoise_seconds": None,
+            "decode_seconds": None,
+            "source": "sglang_status_missing",
+        }
+    return {
+        "denoise_seconds": denoise,
+        "decode_seconds": decode,
+        "source": "sglang_status",
+    }
+
+
+def _plan7_benchmark_fields(
+    *,
+    container: str | None,
+    gpu_name: str | None,
+    gpu_uuid: str | None,
+    peak_gpu_memory_gib: float | None,
+    first_frame_path: Path | None,
+    last_frame_path: Path | None,
+    sglang_status: dict[str, Any] | None,
+) -> dict[str, Any]:
+    return {
+        "container": container,
+        "gpu": {"name": gpu_name, "uuid": gpu_uuid},
+        "peak_gpu_memory_gib": peak_gpu_memory_gib,
+        "input_hashes": {
+            "first_frame": _optional_sha256(first_frame_path),
+            "last_frame": _optional_sha256(last_frame_path),
+        },
+        "sglang_timings": _sglang_timings(sglang_status),
+    }
+
+
 def _ffprobe(path: Path) -> dict[str, Any]:
     result = subprocess.run(
         [
@@ -1259,6 +1389,21 @@ class H3Worker:
             },
             "versions": _manifest_payload(),
         }
+        record.update(
+            _plan7_benchmark_fields(
+                container=_modal_container_id(),
+                gpu_name=_gpu_device_name(),
+                gpu_uuid=_gpu_uuid(),
+                peak_gpu_memory_gib=_peak_gpu_memory_gib(),
+                first_frame_path=(
+                    MEDIA_MOUNT / first_frame.lstrip("/") if first_frame else None
+                ),
+                last_frame_path=(
+                    MEDIA_MOUNT / last_frame.lstrip("/") if last_frame else None
+                ),
+                sglang_status=status,
+            )
+        )
         (output_dir / "benchmark.json").write_text(
             json.dumps(record, indent=2, sort_keys=True)
         )

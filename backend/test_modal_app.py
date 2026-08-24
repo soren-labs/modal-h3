@@ -1,4 +1,6 @@
+import hashlib
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -25,6 +27,8 @@ from backend.modal_app import (
     WORKER_EPHEMERAL_DISK_MIB,
     WORKER_MEMORY_MIB,
     _manifest_payload,
+    _modal_container_id,
+    _plan7_benchmark_fields,
     _server_command,
 )
 from backend.startup_instrumentation import emit_phase
@@ -350,6 +354,108 @@ class SnapshotCoverageTests(unittest.TestCase):
             ),
             "GPU-abc",
         )
+
+
+class Plan7BenchmarkRecordTests(unittest.TestCase):
+    def _fields(self, **overrides: object) -> dict:
+        payload = {
+            "container": None,
+            "gpu_name": None,
+            "gpu_uuid": None,
+            "peak_gpu_memory_gib": None,
+            "first_frame_path": None,
+            "last_frame_path": None,
+            "sglang_status": None,
+        }
+        payload.update(overrides)
+        return _plan7_benchmark_fields(**payload)
+
+    def test_required_keys_present(self) -> None:
+        record = self._fields()
+        self.assertEqual(
+            set(record),
+            {
+                "container",
+                "gpu",
+                "peak_gpu_memory_gib",
+                "input_hashes",
+                "sglang_timings",
+            },
+        )
+        self.assertEqual(set(record["gpu"]), {"name", "uuid"})
+        self.assertEqual(set(record["input_hashes"]), {"first_frame", "last_frame"})
+        self.assertEqual(
+            set(record["sglang_timings"]),
+            {"denoise_seconds", "decode_seconds", "source"},
+        )
+
+    def test_identical_bytes_same_sha256(self) -> None:
+        payload = b"\x00\x01\x02" * 64
+        with tempfile.TemporaryDirectory() as tmp:
+            first = Path(tmp) / "first.png"
+            last = Path(tmp) / "last.png"
+            first.write_bytes(payload)
+            last.write_bytes(payload)
+            record = self._fields(first_frame_path=first, last_frame_path=last)
+        digest = hashlib.sha256(payload).hexdigest()
+        self.assertEqual(record["input_hashes"]["first_frame"], digest)
+        self.assertEqual(record["input_hashes"]["last_frame"], digest)
+        self.assertEqual(
+            record["input_hashes"]["first_frame"],
+            record["input_hashes"]["last_frame"],
+        )
+
+    def test_missing_frames_are_none_hashes(self) -> None:
+        record = self._fields()
+        self.assertIsNone(record["input_hashes"]["first_frame"])
+        self.assertIsNone(record["input_hashes"]["last_frame"])
+
+    def test_status_without_timings_marks_source_missing(self) -> None:
+        record = self._fields(sglang_status={"status": "completed", "id": "vid-1"})
+        self.assertIsNone(record["sglang_timings"]["denoise_seconds"])
+        self.assertIsNone(record["sglang_timings"]["decode_seconds"])
+        self.assertEqual(record["sglang_timings"]["source"], "sglang_status_missing")
+
+    def test_status_with_timings_extracts_seconds(self) -> None:
+        record = self._fields(
+            sglang_status={
+                "status": "completed",
+                "denoise_time": 12.5,
+                "decode_time": 3.25,
+            }
+        )
+        self.assertEqual(record["sglang_timings"]["denoise_seconds"], 12.5)
+        self.assertEqual(record["sglang_timings"]["decode_seconds"], 3.25)
+        self.assertEqual(record["sglang_timings"]["source"], "sglang_status")
+        nested = self._fields(
+            sglang_status={
+                "metrics": {"timings": {"denoise_seconds": 1.0, "decode_seconds": 2.0}}
+            }
+        )
+        self.assertEqual(nested["sglang_timings"]["denoise_seconds"], 1.0)
+        self.assertEqual(nested["sglang_timings"]["decode_seconds"], 2.0)
+        self.assertEqual(nested["sglang_timings"]["source"], "sglang_status")
+
+    def test_container_env_fallback(self) -> None:
+        old_task = os.environ.get("MODAL_TASK_ID")
+        old_container = os.environ.get("MODAL_CONTAINER_ID")
+        try:
+            os.environ.pop("MODAL_TASK_ID", None)
+            os.environ.pop("MODAL_CONTAINER_ID", None)
+            self.assertIsNone(_modal_container_id())
+            os.environ["MODAL_CONTAINER_ID"] = "ctr-1"
+            self.assertEqual(_modal_container_id(), "ctr-1")
+            os.environ["MODAL_TASK_ID"] = "task-9"
+            self.assertEqual(_modal_container_id(), "task-9")
+        finally:
+            if old_task is None:
+                os.environ.pop("MODAL_TASK_ID", None)
+            else:
+                os.environ["MODAL_TASK_ID"] = old_task
+            if old_container is None:
+                os.environ.pop("MODAL_CONTAINER_ID", None)
+            else:
+                os.environ["MODAL_CONTAINER_ID"] = old_container
 
 
 if __name__ == "__main__":
