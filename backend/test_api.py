@@ -4,6 +4,7 @@ import unittest
 from pathlib import Path
 
 from backend.flows.generate_video import submit_generate
+from backend.generation import GenerationParamError, resolve_generation
 from backend.jobs.lifecycle import JobPhase, JobStatus, PRESET_TO_MODE
 from backend.jobs.store import MemoryJobStore, apply_phase, new_record, set_store
 
@@ -130,6 +131,82 @@ class ApiHealthTests(unittest.TestCase):
         self.assertEqual(status.status_code, 200)
         self.assertEqual(status.json()["status"], "succeeded")
         set_store(None)
+
+    def test_post_mode_and_overrides(self) -> None:
+        from fastapi.testclient import TestClient
+
+        from backend.api.app import create_app
+
+        store = MemoryJobStore()
+        set_store(store)
+        os.environ["H3_API_DRY_RUN"] = "1"
+        with tempfile.TemporaryDirectory() as tmp:
+            os.environ["H3_MEDIA_ROOT"] = tmp
+            from backend.modules import media as media_mod
+
+            media_mod.MEDIA_ROOT = Path(tmp)
+            client = TestClient(create_app())
+            catalog = client.get("/v1/presets")
+            self.assertEqual(catalog.status_code, 200)
+            self.assertIn("turbo", catalog.json()["presets"])
+            response = client.post(
+                "/v1/videos",
+                data={
+                    "prompt": "a quiet street at dusk",
+                    "task": "t2va",
+                    "mode": "turbo",
+                    "steps": "9",
+                    "duration_seconds": "5",
+                    "short_edge": "768",
+                    "aspect_ratio": "16:9",
+                    "seed": "7",
+                },
+            )
+        self.assertEqual(response.status_code, 202)
+        body = response.json()
+        self.assertEqual(body["mode"], "turbo")
+        self.assertEqual(body["num_inference_steps"], 9)
+        self.assertEqual(body["duration_seconds"], 5.0)
+        self.assertEqual(body["short_edge"], 768)
+        bad = client.post(
+            "/v1/videos",
+            data={"prompt": "x", "mode": "base", "preset_name": "turbo"},
+        )
+        self.assertEqual(bad.status_code, 400)
+        set_store(None)
+
+
+class GenerationSpecTests(unittest.TestCase):
+    def test_mode_defaults_and_overrides(self) -> None:
+        spec = resolve_generation(prompt="cats", mode="turbo")
+        self.assertEqual(spec["preset_name"], "turbo")
+        self.assertEqual(spec["num_inference_steps"], 9)
+        spec = resolve_generation(
+            prompt="cats",
+            mode="base",
+            num_inference_steps=30,
+            duration_seconds=4,
+            short_edge=512,
+            aspect_ratio="9:16",
+        )
+        self.assertEqual(spec["preset_name"], "base_fast")
+        self.assertEqual(spec["num_inference_steps"], 30)
+        self.assertEqual(spec["duration_seconds"], 4.0)
+        self.assertEqual(spec["short_edge"], 512)
+        self.assertEqual(spec["aspect_ratio"], "9:16")
+        with self.assertRaises(GenerationParamError):
+            resolve_generation(prompt="cats", mode="base", preset_name="turbo")
+        from backend.generation import bind_to_deployed_preset
+
+        bound = bind_to_deployed_preset(
+            resolve_generation(prompt="cats", mode="base", num_inference_steps=50)
+        )
+        self.assertEqual(bound["preset_name"], "base_reference")
+        with self.assertRaises(GenerationParamError):
+            bind_to_deployed_preset(
+                resolve_generation(prompt="cats", mode="base", duration_seconds=4)
+            )
+        self.assertEqual(PRESET_TO_MODE["turbo"], "turbo")
 
 
 if __name__ == "__main__":

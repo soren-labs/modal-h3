@@ -12,9 +12,9 @@ import time
 import urllib.error
 import urllib.request
 import uuid
-from dataclasses import asdict, dataclass
+from dataclasses import asdict
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 
 import modal
 
@@ -43,6 +43,13 @@ from backend.constants import (
     COMPILE_VOLUME_NAME,
     MEDIA_VOLUME_NAME,
     MODEL_VOLUME_NAME,
+)
+from backend.generation import (
+    PRESETS,
+    ModeName,
+    Preset,
+    PresetName,
+    TaskName,
 )
 
 MODEL_MOUNT = Path("/models")
@@ -82,7 +89,9 @@ WORKER_TIMEOUT_SECONDS = 60 * 60
 
 # Phase 0 callers should set this explicitly while measuring cold/warm starts.
 KEEP_WARM_SECONDS = int(os.environ.get("H3_KEEP_WARM_SECONDS", "600"))
-ENABLE_GPU_SNAPSHOT = os.environ.get("H3_ENABLE_GPU_SNAPSHOT", "1").lower() in {
+# GPU snapshots hang this account on NCCL restore. Default is a CPU memory
+# snapshot: snap=True never touches CUDA, snap=False revives CUDA on the B300.
+ENABLE_GPU_SNAPSHOT = os.environ.get("H3_ENABLE_GPU_SNAPSHOT", "0").lower() in {
     "1",
     "true",
     "yes",
@@ -112,46 +121,20 @@ runtime_image = (
     .apt_install("curl", "ffmpeg", "jq")
     # Keep the SGLang image's internally matched Transformers/Hub versions.
     .uv_pip_install("httpx==0.28.1")
-    .env({"TORCHINDUCTOR_COMPILE_THREADS": "1"})
+    .env(
+        {
+            "TORCHINDUCTOR_COMPILE_THREADS": "1",
+            # xformers import otherwise calls torch.cuda.get_device_capability
+            # during CPU snapshots and poisons restore (0 GPUs).
+            "XFORMERS_ENABLE_TRITON": "1",
+            # Bake the deploy-time flag into the image so the remote worker
+            # matches the decorator. Local os.environ is not visible remotely.
+            "H3_ENABLE_GPU_SNAPSHOT": "1" if ENABLE_GPU_SNAPSHOT else "0",
+        }
+    )
 )
 
 app = modal.App(APP_NAME)
-
-
-PresetName = Literal["base_reference", "base_fast", "turbo"]
-TaskName = Literal["t2va", "fl2va"]
-ModeName = Literal["base", "turbo"]
-
-
-@dataclass(frozen=True)
-class Preset:
-    name: PresetName
-    mode: Literal["base", "turbo"]
-    num_inference_steps: int
-    duration_seconds: float = 5.0
-    short_edge: int = 768
-    aspect_ratio: str = "16:9"
-    flow_shift: float = 12.0
-    audio_flow_shift: float = 3.0
-
-
-PRESETS: dict[PresetName, Preset] = {
-    "base_reference": Preset(
-        name="base_reference",
-        mode="base",
-        num_inference_steps=50,
-    ),
-    "base_fast": Preset(
-        name="base_fast",
-        mode="base",
-        num_inference_steps=21,
-    ),
-    "turbo": Preset(
-        name="turbo",
-        mode="turbo",
-        num_inference_steps=9,
-    ),
-}
 
 
 def _manifest_payload() -> dict[str, Any]:
@@ -726,27 +709,79 @@ def _timed_import(module_name: str) -> float:
     return time.perf_counter() - started
 
 
-def _preload_gpu_snapshot_runtime() -> dict[str, float]:
-    """Import restore-path modules while the GPU snapshot is being built.
+_CUDA_ABSENT_VALUES = frozenset({"", "none", "void", "null", "-1"})
 
-    launch_server alone leaves uvicorn/FastAPI and sglang.srt out of the
+
+def _clear_cpu_snapshot_cuda_env() -> dict[str, Any]:
+    """Drop snapshot-inherited CUDA hides such as CUDA_VISIBLE_DEVICES=none."""
+
+    before = {
+        "CUDA_VISIBLE_DEVICES": os.environ.get("CUDA_VISIBLE_DEVICES"),
+        "NVIDIA_VISIBLE_DEVICES": os.environ.get("NVIDIA_VISIBLE_DEVICES"),
+    }
+    for key in ("CUDA_VISIBLE_DEVICES", "NVIDIA_VISIBLE_DEVICES"):
+        val = os.environ.get(key)
+        if val is not None and str(val).strip().lower() in _CUDA_ABSENT_VALUES:
+            os.environ.pop(key, None)
+    return {
+        "before": before,
+        "after": {
+            "CUDA_VISIBLE_DEVICES": os.environ.get("CUDA_VISIBLE_DEVICES"),
+            "NVIDIA_VISIBLE_DEVICES": os.environ.get("NVIDIA_VISIBLE_DEVICES"),
+        },
+    }
+
+
+def _revive_cuda_after_cpu_snapshot() -> dict[str, Any]:
+    """Make CUDA visible after a CPU memory snapshot restore.
+
+    Modal CPU snapshots hide the GPU. Any torch.cuda query during snap=True
+    initializes CUDA with zero devices, and restore then raises
+    "No CUDA GPUs are available". Clear the inherited env, then import torch
+    for the first time and require a live GPU before starting SGLang.
+    """
+
+    env_report = _clear_cpu_snapshot_cuda_env()
+    import torch  # first import: snap=True must not have loaded torch
+
+    _ = torch.cuda
+    state = _cuda_runtime_state(allocate=True)
+    state["cpu_snapshot_env"] = env_report
+    if not state.get("cuda_available") or int(state.get("device_count") or 0) < 1:
+        raise RuntimeError(
+            "CPU snapshot restore did not see a GPU after CUDA revive: "
+            f"{json.dumps(state, default=str)}"
+        )
+    return state
+
+
+def _preload_snapshot_runtime(*, gpu_touching: bool) -> dict[str, float]:
+    """Import restore-path modules. GPU-touching imports are opt-in.
+
+    launch_server alone leaves uvicorn/FastAPI and sglang.srt out of a GPU
     snapshot. Restore then pays ~12s before dispatch and ~17s inside dist
-    init, much of it first-time imports.
+    init, much of it first-time imports. CPU snapshots must not import
+    torch/sglang here: that poisons CUDA for restore.
     """
 
     timings: dict[str, float] = {
-        "launch_server": _import_serving_runtime(),
         "uvicorn": _timed_import("uvicorn"),
-        "http_server": _timed_import(
-            "sglang.multimodal_gen.runtime.entrypoints.http_server"
-        ),
-        "trace_wrapper": _timed_import(
-            "sglang.multimodal_gen.runtime.utils.trace_wrapper"
-        ),
-        "srt_parallel_state": _timed_import("sglang.srt.distributed.parallel_state"),
-        "srt_runtime_context": _timed_import("sglang.srt.runtime_context"),
-        "srt_server_args": _timed_import("sglang.srt.server_args"),
     }
+    if not gpu_touching:
+        timings["total"] = timings["uvicorn"]
+        return timings
+    timings["launch_server"] = _import_serving_runtime()
+    timings["http_server"] = _timed_import(
+        "sglang.multimodal_gen.runtime.entrypoints.http_server"
+    )
+    timings["trace_wrapper"] = _timed_import(
+        "sglang.multimodal_gen.runtime.utils.trace_wrapper"
+    )
+    timings["srt_parallel_state"] = _timed_import(
+        "sglang.srt.distributed.parallel_state"
+    )
+    timings["srt_runtime_context"] = _timed_import("sglang.srt.runtime_context")
+    timings["srt_server_args"] = _timed_import("sglang.srt.server_args")
     for optional in (
         "sglang.srt.distributed.device_communicators.pynccl",
         "sglang.srt.distributed.device_communicators.custom_all_reduce",
@@ -889,43 +924,65 @@ class H3Worker:
         _configure_compile_cache_env()
         _configure_snapshot_distributed_env()
 
-        # Import the serving runtime with a real GPU visible so restore can
-        # reuse CUDA in-process. Do not read safetensors or construct the model.
         import importlib.metadata
 
-        import sglang
-        preload_timings = _preload_gpu_snapshot_runtime()
-        serving_runtime_import_seconds = float(preload_timings.get("launch_server", 0.0))
-        prepare_started = time.perf_counter()
         self.server_argument_values = _server_argument_values(self.mode)
-        warmed_values, _adaln_info = _restore_server_argument_values(
-            self.server_argument_values
-        )
-        _prepare_server_args_from_values(warmed_values)
-        preload_timings["prepare_server_args"] = time.perf_counter() - prepare_started
-        cuda_snapshot = _cuda_runtime_state(allocate=ENABLE_GPU_SNAPSHOT)
-
         distribution_versions: dict[str, str] = {}
         for name in ("torch", "transformers", "diffusers", "sglang"):
             try:
                 distribution_versions[name] = importlib.metadata.version(name)
             except importlib.metadata.PackageNotFoundError:
                 distribution_versions[name] = "not-installed"
+
+        if ENABLE_GPU_SNAPSHOT:
+            # GPU snapshot: import the serving runtime with a real B300 so
+            # restore can reuse CUDA in-process. Do not read safetensors.
+            import sglang
+
+            preload_timings = _preload_snapshot_runtime(gpu_touching=True)
+            prepare_started = time.perf_counter()
+            warmed_values, _adaln_info = _restore_server_argument_values(
+                self.server_argument_values
+            )
+            _prepare_server_args_from_values(warmed_values)
+            preload_timings["prepare_server_args"] = (
+                time.perf_counter() - prepare_started
+            )
+            cuda_snapshot = _cuda_runtime_state(allocate=True)
+            sglang_version = str(getattr(sglang, "__version__", "unknown"))
+        else:
+            # CPU snapshot has no GPU. Do not import torch/sglang or call
+            # ServerArgs: that initializes CUDA with zero devices and restore
+            # raises "No CUDA GPUs are available".
+            os.environ.setdefault("PYTORCH_NVML_BASED_CUDA_CHECK", "1")
+            preload_timings = _preload_snapshot_runtime(gpu_touching=False)
+            cuda_snapshot = {
+                "deferred_until_restore": True,
+                "reason": "cpu_memory_snapshot_no_gpu",
+            }
+            sglang_version = "deferred"
+
+        serving_runtime_import_seconds = float(
+            preload_timings.get("launch_server", 0.0)
+        )
         self.snapshot_runtime = {
-            "sglang": str(getattr(sglang, "__version__", "unknown")),
+            "sglang": sglang_version,
             "python": sys.version.split()[0],
             "serving_runtime_module": SERVING_RUNTIME_MODULE,
             "serving_runtime_import_seconds": serving_runtime_import_seconds,
             "preload_timings": preload_timings,
             "max_rss_mib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024,
             "distributions": distribution_versions,
+            "enable_gpu_snapshot": ENABLE_GPU_SNAPSHOT,
+            "snapshot_kind": "gpu" if ENABLE_GPU_SNAPSHOT else "cpu_memory",
             "cuda": cuda_snapshot,
             "weights_loaded": False,
         }
         compile_volume.commit()
         self.snapshot_build_seconds = time.monotonic() - build_started
+        kind = self.snapshot_runtime["snapshot_kind"]
         print(
-            f"GPU runtime snapshot ready: mode={self.mode} "
+            f"{kind} runtime snapshot ready: mode={self.mode} "
             f"build_seconds={self.snapshot_build_seconds:.3f} "
             f"cuda_available={cuda_snapshot.get('cuda_available')}",
             flush=True,
@@ -936,6 +993,23 @@ class H3Worker:
         load_started = time.monotonic()
         self.container_started_at = time.time()
         _configure_snapshot_distributed_env()
+        cuda_revive: dict[str, Any] | None = None
+        if not ENABLE_GPU_SNAPSHOT:
+            cuda_revive = _revive_cuda_after_cpu_snapshot()
+            restore_preload = _preload_snapshot_runtime(gpu_touching=True)
+            snapshot_runtime = getattr(self, "snapshot_runtime", None)
+            if isinstance(snapshot_runtime, dict):
+                snapshot_runtime = dict(snapshot_runtime)
+                snapshot_runtime["cuda"] = cuda_revive
+                snapshot_runtime["restore_preload"] = restore_preload
+                self.snapshot_runtime = snapshot_runtime
+        create_started = float(
+            getattr(self, "snapshot_build_started_at", self.container_started_at)
+        )
+        build_seconds = float(getattr(self, "snapshot_build_seconds", 0.0) or 0.0)
+        self.restored_from_snapshot = (self.container_started_at - create_started) > (
+            build_seconds + 8.0
+        )
         # Bootstrap verifies the immutable, pinned Volume before deployment. Do
         # not spend cold-start metadata round trips rewalking it here.
         self.model_validation = {
@@ -947,6 +1021,13 @@ class H3Worker:
             "serving_runtime_preloaded": SERVING_RUNTIME_MODULE in sys.modules,
             "prefetch_enabled": prefetch_enabled(PREFETCH_FLAG_PATH),
             "prefetch_workers": prefetch_workers(),
+            "restored_from_snapshot": self.restored_from_snapshot,
+            "enable_gpu_snapshot": ENABLE_GPU_SNAPSHOT,
+            "cuda_available_after_revive": (
+                None
+                if cuda_revive is None
+                else bool(cuda_revive.get("cuda_available"))
+            ),
         }
         argument_values, adaln_info = _restore_server_argument_values(
             self.server_argument_values
@@ -1011,7 +1092,8 @@ class H3Worker:
         print(
             f"Volume-backed worker ready: mode={self.mode} "
             f"load_seconds={self.volume_load_seconds:.3f} "
-            f"prefetch={self.fork_restore['prefetch_enabled']}",
+            f"prefetch={self.fork_restore['prefetch_enabled']} "
+            f"restored_from_snapshot={self.restored_from_snapshot}",
             flush=True,
         )
 
@@ -1024,6 +1106,7 @@ class H3Worker:
             "snapshot_build_started_at": self.snapshot_build_started_at,
             "snapshot_build_seconds": self.snapshot_build_seconds,
             "volume_load_seconds": self.volume_load_seconds,
+            "restored_from_snapshot": getattr(self, "restored_from_snapshot", False),
             "model_validation": self.model_validation,
             "snapshot_runtime": self.snapshot_runtime,
             "fork_restore": getattr(self, "fork_restore", {}),

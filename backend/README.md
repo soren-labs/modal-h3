@@ -1,7 +1,7 @@
 # MiniMax H3 FL2VA on Modal
 
-Deploy SGLang FL2VA on one B300. Base and Turbo are parameterized `H3Worker`
-variants. There is no public FastAPI: callers use the deployed Modal class.
+Deploy SGLang FL2VA on one B300. Callers use the CPU FastAPI app
+`minimax-h3-api` (`POST /v1/videos`) or the Modal class `H3Worker`.
 
 ```python
 import modal
@@ -27,9 +27,14 @@ H3Worker(mode="base").generate.remote(
 - Compile-cache Volume: `minimax-h3-compile-cache` (JIT + AdaLN cache)
 - App: `minimax-h3-fl2va` (`H3Worker` only)
 - Keep-warm: `H3_KEEP_WARM_SECONDS` (default 600)
-- GPU memory snapshot: enabled (`enable_gpu_snapshot`). Snapshot holds
-  CUDA-initialized SGLang/torch (~5.5 GiB RSS), never the 120GB weights.
+- Memory snapshot: enabled. Default is a **CPU** snapshot
+  (`H3_ENABLE_GPU_SNAPSHOT=0`): `snap=True` must not import torch/sglang.
+  Restore clears `CUDA_VISIBLE_DEVICES=none` and initializes CUDA on the B300.
+  GPU snapshots (`H3_ENABLE_GPU_SNAPSHOT=1`) still hang this account on NCCL.
+  Weights stay on Volume.
 - After restore, SGLang runs in-process threads. Do not fork or spawn.
+  Do not redeploy `minimax-h3-fl2va` after a successful restore, or the
+  snapshot is discarded.
 
 Prefetch and AdaLN default on when their Volume flag files are missing.
 `/health` does not run warmup.
@@ -92,9 +97,9 @@ PYTHONPATH=. uv run --project backend python -m backend.benchmark_cold_start \
 Acceptance metric is `volume_load_seconds` (snapshot restore → `/health=200`).
 Do not count B300 queue time, `client_wall_seconds`, or first-generate JIT.
 
-Current GPU-snapshot baseline (2026-08-18): **97.53s**. The next unmeasured
-cut (pre-parse `ServerArgs` during `snap=True`) is in
-`backend/NEXT_COLD_START.md`.
+Old-account GPU-snapshot baseline (2026-08-18): **97.53s**. This account's
+reusable score is the latest `backend/benchmarks/*-cpu-snapshot-restore.json`
+(`restored_from_snapshot=true`). Do not redeploy after that file is written.
 
 ## Generate
 

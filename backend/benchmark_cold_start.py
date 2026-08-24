@@ -7,6 +7,7 @@ import json
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 import modal
 
@@ -77,19 +78,30 @@ def stop_h3_containers() -> list[str]:
     return stopped
 
 
-def wait_until_no_containers(timeout: float = 90.0) -> None:
-    """Block until Modal reports no running containers for this app."""
+def _list_h3_containers() -> list[dict]:
+    app_id = _app_id()
+    args = ["container", "list", "--json"]
+    if app_id:
+        args.extend(["--app-id", app_id])
+    listed = _modal(*args)
+    if listed.returncode != 0 or not listed.stdout.strip():
+        return []
+    try:
+        rows = json.loads(listed.stdout)
+    except json.JSONDecodeError:
+        return []
+    return rows if isinstance(rows, list) else []
+
+
+def wait_until_no_containers(timeout: float = 180.0) -> None:
+    """Block until this app has no running or pending H3Worker containers."""
 
     deadline = time.time() + timeout
     while time.time() < deadline:
-        listed = _modal("container", "list", "--json")
-        rows = (
-            json.loads(listed.stdout)
-            if listed.returncode == 0 and listed.stdout.strip()
-            else []
-        )
+        rows = _list_h3_containers()
         if not rows:
             return
+        stop_h3_containers()
         time.sleep(2)
     raise TimeoutError("containers did not drain")
 
@@ -114,7 +126,7 @@ def _run_measure_restore(mode: str) -> dict:
     wait_until_no_containers()
 
     results = []
-    for label in ("create", "restore"):
+    for label in ("create", "restore", "confirm"):
         print(f"\n=== {label} ===", flush=True)
         result = _call_readiness(mode)
         result["ab_label"] = label
@@ -123,12 +135,34 @@ def _run_measure_restore(mode: str) -> dict:
         stop_h3_containers()
         wait_until_no_containers()
 
-    create, restore = results
+    create, restore, confirm = results
+    if not restore.get("healthy"):
+        raise SystemExit("restore did not reach /health=200")
+    if not restore.get("restored_from_snapshot"):
+        raise SystemExit(
+            "restore call did not restore from a memory snapshot "
+            "(likely CPU snapshot create fallback). Not a valid score."
+        )
+    confirm_restored = bool(
+        confirm.get("restored_from_snapshot") and confirm.get("healthy")
+    )
+    if not confirm_restored:
+        print(
+            "confirm was not a snapshot restore (Modal often recaptures on a "
+            "new worker type). restore score is still valid.",
+            flush=True,
+        )
+
     summary = {
         "create_volume_load_seconds": create.get("volume_load_seconds"),
         "create_client_wall_seconds": create.get("client_wall_seconds"),
+        "create_restored_from_snapshot": create.get("restored_from_snapshot"),
         "restore_volume_load_seconds": restore.get("volume_load_seconds"),
         "restore_client_wall_seconds": restore.get("client_wall_seconds"),
+        "restore_restored_from_snapshot": restore.get("restored_from_snapshot"),
+        "restore_snapshot_kind": (
+            (restore.get("snapshot_runtime") or {}).get("snapshot_kind")
+        ),
         "restore_spawn_import_seconds": _phase_seconds(restore, "spawn_import_done"),
         "restore_cli_import_seconds": _phase_seconds(restore, "cli_import_done"),
         "restore_inner_start_method": (
@@ -136,16 +170,28 @@ def _run_measure_restore(mode: str) -> dict:
             .get("inner_process_start", {})
             .get("start_method")
         ),
-        "restore_cuda_available": ((restore.get("snapshot_runtime") or {}).get("cuda") or {}).get(
-            "cuda_available"
-        ),
+        "restore_cuda_available": (
+            (restore.get("snapshot_runtime") or {}).get("cuda") or {}
+        ).get("cuda_available"),
+        "confirm_volume_load_seconds": confirm.get("volume_load_seconds"),
+        "confirm_client_wall_seconds": confirm.get("client_wall_seconds"),
+        "confirm_restored_from_snapshot": confirm.get("restored_from_snapshot"),
         "target_seconds": 90,
         "restore_meets_target": bool(
             restore.get("volume_load_seconds") is not None
             and float(restore["volume_load_seconds"]) <= 90
         ),
+        "same_order_as_restore": bool(
+            confirm.get("volume_load_seconds") is not None
+            and restore.get("volume_load_seconds") is not None
+            and abs(
+                float(confirm["volume_load_seconds"])
+                - float(restore["volume_load_seconds"])
+            )
+            < 40
+        ),
     }
-    return summary
+    return {"summary": summary, "results": results}
 
 
 def main() -> None:
@@ -154,13 +200,23 @@ def main() -> None:
     parser.add_argument(
         "--measure-restore",
         action="store_true",
-        help="Create a GPU snapshot, drain, then measure a true restore→healthy.",
+        help="Create a memory snapshot, drain, measure restore, then confirm reuse.",
+    )
+    parser.add_argument(
+        "--output",
+        default="",
+        help="Write create/restore/confirm JSON to this path.",
     )
     args = parser.parse_args()
 
     if args.measure_restore:
-        summary = _run_measure_restore(args.mode)
-        print(json.dumps(summary, indent=2, sort_keys=True))
+        payload = _run_measure_restore(args.mode)
+        print(json.dumps(payload["summary"], indent=2, sort_keys=True))
+        if args.output:
+            Path(args.output).write_text(
+                json.dumps(payload, indent=2, default=str, sort_keys=True)
+            )
+            print(f"wrote {args.output}", flush=True)
         return
 
     result = _call_readiness(args.mode)

@@ -2,7 +2,8 @@ from __future__ import annotations
 
 from typing import Any
 
-from backend.jobs.lifecycle import JobPhase, PRESET_TO_MODE
+from backend.generation import resolve_generation, bind_to_deployed_preset
+from backend.jobs.lifecycle import JobPhase
 from backend.jobs.store import JobStore, new_record
 from backend.modules.media import save_job_asset
 
@@ -13,23 +14,44 @@ def submit_generate(
     job_id: str,
     prompt: str,
     task: str,
-    preset_name: str,
     seed: int,
     first_frame: bytes | None,
     last_frame: bytes | None,
     first_filename: str | None,
     last_filename: str | None,
     dry_run: bool,
+    mode: str | None = None,
+    preset_name: str | None = None,
+    num_inference_steps: int | None = None,
+    duration_seconds: float | None = None,
+    short_edge: int | None = None,
+    aspect_ratio: str | None = None,
 ) -> dict[str, Any]:
-    mode = PRESET_TO_MODE[preset_name]
+    spec = bind_to_deployed_preset(
+        resolve_generation(
+            prompt=prompt,
+            task=task,
+            mode=mode,
+            preset_name=preset_name,
+            num_inference_steps=num_inference_steps,
+            duration_seconds=duration_seconds,
+            short_edge=short_edge,
+            aspect_ratio=aspect_ratio,
+            seed=seed,
+        )
+    )
     record = store.create(
         new_record(
             job_id,
-            mode=mode,
-            task=task,
-            preset_name=preset_name,
-            prompt=prompt,
-            seed=seed,
+            mode=spec["mode"],
+            task=spec["task"],
+            preset_name=spec["preset_name"],
+            prompt=spec["prompt"],
+            seed=spec["seed"],
+            num_inference_steps=spec["num_inference_steps"],
+            duration_seconds=spec["duration_seconds"],
+            short_edge=spec["short_edge"],
+            aspect_ratio=spec["aspect_ratio"],
         )
     )
     extra: dict[str, Any] = {}

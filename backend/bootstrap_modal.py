@@ -123,6 +123,11 @@ def main() -> None:
         help="After deployment, allocate a B300 and measure restore→healthy.",
     )
     parser.add_argument(
+        "--cover-snapshots",
+        action="store_true",
+        help="After deploy, cold-start until consecutive snapshot restores (covers worker types).",
+    )
+    parser.add_argument(
         "--mode", choices=("base", "turbo"), default="base"
     )
     args = parser.parse_args()
@@ -170,6 +175,16 @@ def main() -> None:
                 "--mode",
                 args.mode,
                 "--measure-restore",
+            ]
+        )
+    if args.cover_snapshots:
+        _run(
+            [
+                sys.executable,
+                "-m",
+                "backend.warmup_snapshot_coverage",
+                "--mode",
+                args.mode,
             ]
         )
 

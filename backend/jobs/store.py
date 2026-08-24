@@ -38,6 +38,10 @@ def new_record(
     preset_name: str,
     prompt: str,
     seed: int,
+    num_inference_steps: int | None = None,
+    duration_seconds: float | None = None,
+    short_edge: int | None = None,
+    aspect_ratio: str | None = None,
 ) -> dict[str, Any]:
     now = time.time()
     return {
@@ -50,6 +54,10 @@ def new_record(
         "preset_name": preset_name,
         "prompt": prompt,
         "seed": seed,
+        "num_inference_steps": num_inference_steps,
+        "duration_seconds": duration_seconds,
+        "short_edge": short_edge,
+        "aspect_ratio": aspect_ratio,
         "first_frame": None,
         "last_frame": None,
         "function_call_id": None,

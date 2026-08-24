@@ -2,6 +2,16 @@ from __future__ import annotations
 
 from enum import StrEnum
 
+from backend.generation import PRESET_TO_MODE
+
+__all__ = [
+    "JobStatus",
+    "JobPhase",
+    "TERMINAL_PHASES",
+    "PHASE_TO_STATUS",
+    "PRESET_TO_MODE",
+]
+
 
 class JobStatus(StrEnum):
     queued = "queued"
@@ -45,10 +55,4 @@ PHASE_TO_STATUS = {
     JobPhase.succeeded: JobStatus.succeeded,
     JobPhase.failed: JobStatus.failed,
     JobPhase.cancelled: JobStatus.cancelled,
-}
-
-PRESET_TO_MODE = {
-    "base_reference": "base",
-    "base_fast": "base",
-    "turbo": "turbo",
 }
